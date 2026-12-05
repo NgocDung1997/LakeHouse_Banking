@@ -9,6 +9,7 @@ job_description:
     - cob_dt
 source:
   type: spark
+  date_range: true          # SQL reads {from_dt} .. {to_dt} at once (TU-024)
   main_table: bronze.t24.account
   sql: |
     SELECT b.cob_dt,
@@ -19,11 +20,15 @@ source:
            UPPER(TRIM(b.status))       AS account_status,
            b.balance
     FROM bronze.t24.account b
-    LEFT JOIN silver.base.dim_account a
-           ON a.account_num = TRIM(b.account_num) AND b.cob_dt BETWEEN a.valid_from AND a.valid_to
-    LEFT JOIN silver.base.dim_party p
-           ON p.customer_id = b.customer_id AND b.cob_dt BETWEEN p.valid_from AND p.valid_to
-    WHERE b.cob_dt = DATE '{cob_dt}'
+    -- SCD2 dims are cut to the versions valid in the loaded dates BEFORE the join (tuning SQL-5, TU-013);
+    -- one run covers from_dt .. to_dt (source.date_range, TU-024)
+    LEFT JOIN (SELECT * FROM silver.base.dim_account WHERE valid_from <= DATE '{to_dt}' AND valid_to >= DATE '{from_dt}') a
+           ON a.account_num = TRIM(b.account_num)
+           AND b.cob_dt BETWEEN a.valid_from AND a.valid_to
+    LEFT JOIN (SELECT * FROM silver.base.dim_party WHERE valid_from <= DATE '{to_dt}' AND valid_to >= DATE '{from_dt}') p
+           ON p.customer_id = b.customer_id
+           AND b.cob_dt BETWEEN p.valid_from AND p.valid_to
+    WHERE b.cob_dt BETWEEN DATE '{from_dt}' AND DATE '{to_dt}'
 target:
   type: iceberg
   target_table: silver.base.fact_account_balance

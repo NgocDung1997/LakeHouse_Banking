@@ -10,13 +10,12 @@ source:
   type: spark
   main_table: silver.base.fact_loan_balance
   period: monthly
+  # one value per date, computed before the SQL and pasted as a literal ({lookup.<name>}): the fact is then
+  # pruned to one partition instead of joined on a run-time value (tuning SQL-3, TU-011)
+  lookups:
+    prev_as_of_dt: SELECT MAX(cob_dt) FROM silver.base.fact_loan_balance WHERE cob_dt <= DATE '{prev_month_end}'
   sql: |
-    WITH prev_dt AS (
-        SELECT MAX(cob_dt) AS prev_as_of_dt
-        FROM silver.base.fact_loan_balance
-        WHERE cob_dt <= DATE '{prev_month_end}'
-    ),
-    curr AS (
+    WITH curr AS (
         SELECT
             contract_id,
             debt_group,
@@ -30,13 +29,12 @@ source:
             b.debt_group,
             b.outstanding_balance
         FROM silver.base.fact_loan_balance b
-        INNER JOIN prev_dt d
-          ON b.cob_dt = d.prev_as_of_dt
+        WHERE b.cob_dt = {lookup.prev_as_of_dt}
     )
     SELECT
         DATE '{month_start}'                                                               AS snapshot_month,
         DATE '{cob_dt}'                                                                    AS as_of_dt,
-        (SELECT prev_as_of_dt FROM prev_dt)                                                AS prev_as_of_dt,
+        {lookup.prev_as_of_dt}                                                             AS prev_as_of_dt,
         COALESCE(CAST(p.debt_group AS STRING), 'NEW')                                      AS from_group,
         COALESCE(CAST(c.debt_group AS STRING), 'CLOSED')                                   AS to_group,
         CAST(COUNT(*) AS BIGINT)                                                           AS contract_cnt,

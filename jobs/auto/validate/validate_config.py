@@ -7,7 +7,7 @@ File checks (rules.py):    header / field count, names, load_type, event_col rul
 Source checks (Postgres):  source_domain / source_table exist, event_col exists and is a date / timestamp,
                            columns exist, source_filter runs                      (skip with --offline)
 
-Each message starts with a known-issue ID — see known_issues/README.md, category "Validate".
+Each message starts with a known-issue ID — see docs/known_issues.md, category "Validate".
 Also used by job_config.load_jobs(), so generate_jobs.py, run_domain.py and ingest_table.py validate first.
 
 Run (from the host):
@@ -145,7 +145,7 @@ def main() -> int:
     fixed = sum(1 for i in issues if i.level == FIXED)
     print(f"\n{len(tables)} table(s), {sum(len(v) for v in specs.values())} column(s) checked"
           f"{'' if not args.offline else ' (offline)'}: {errors} error(s), {fixed} fixed. "
-          f"Details per ID: known_issues/README.md → Validate")
+          f"Details per ID: docs/known_issues.md → Validate")
     return 1 if errors else 0
 
 

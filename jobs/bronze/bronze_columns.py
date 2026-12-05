@@ -2,7 +2,7 @@
 Append the bronze technical columns to a source DataFrame (used by every bronze job and auto/param).
 Other shared code: jobs/common/jdbc.py (read / create table), load_patterns.overwrite_partition (write),
 jobs/common/dates.py, jobs/common/parsers.py.
-Columns added here (see data_dictionary.md § Bronze layer):
+Columns added here (see docs/data_dictionary.md § Bronze layer):
 
     cob_dt        date       business date of the row (partition column)
     _load_type    string     snapshot | incremental | init (first load of an incremental table) | full (full

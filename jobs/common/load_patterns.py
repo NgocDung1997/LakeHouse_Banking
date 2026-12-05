@@ -17,6 +17,9 @@ calls ONE function of this module to write them. Pick the function by table type
 
 Helpers for the date loop of a job: source_dates(), scd2_latest_version(); for the job log: last_commit_summary().
 
+Return value: merge_upsert / scd1 / scd2 / scd3 return the number of rows sent to the MERGE (0 = nothing new or
+changed: the MERGE is skipped, no Iceberg commit is made); the overwrite / append patterns return None.
+
 Conventions for the silver patterns (overwrite_where, append, merge_upsert, scd1, scd2, scd3):
     * The input is a temp view with the rows of ONE cob_dt. Its columns starting with "__" are helpers: they can be
       used in dedup_order / hash_cols but are NOT written (e.g. "__batch_id" = bronze run, "__name_hash").
@@ -36,7 +39,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from common.jdbc import Jdbc
+from common.jdbc import SCD_TABLE_PROPERTIES, Jdbc
 
 # Technical columns written by the silver patterns
 TECH_COLUMNS = ["_row_hash", "_batch_id", "_updated_at"]   # patterns that compare with the target
@@ -44,6 +47,10 @@ AUDIT_COLUMNS = ["_batch_id", "_updated_at"]               # overwrite_where: no
 DIM_NOT_HASHED = ("cob_dt",)        # dimensions: cob_dt only says which load wrote the row, it is not a change
 END_OF_TIME = "9999-12-31"          # valid_to of the current (open) SCD2 version
 INITIAL_VALID_FROM = "1900-01-01"   # valid_from of the versions created by the FIRST load of an SCD2 table
+# dedup_order: True = run the ROW_NUMBER() de-duplication only when the view really has duplicate keys (one
+# COUNT(*) vs COUNT(DISTINCT key) pass first). Measured (tuning SQL-7, TU-015): 2M rows 15.4 s → 15.0 s only, not
+# worth the extra pass over the source, so it stays OFF; kept for the benchmark jobs/tuning/sql_tuning.py.
+DEDUP_ONLY_IF_DUPLICATES = False
 
 
 # ============================================================================ small SQL helpers
@@ -68,7 +75,19 @@ def _view_columns(spark: SparkSession, view: str) -> List[str]:
 
 
 def _max_sk(spark: SparkSession, target: str, sk_col: str) -> int:
-    """Highest surrogate key already in the target (0 for an empty table) — new keys continue from it."""
+    """Highest surrogate key already in the target (0 for an empty table) — new keys continue from it.
+
+    Read from the Iceberg `files` metadata (upper bound of the column in each data file) instead of scanning the
+    table: tuning SQL-4 (TU-012), 2M rows 0.33 s -> 0.12 s. The bound is never lower than the real maximum (rows
+    removed by a merge-on-read delete file can only make it higher, i.e. a gap, never a re-used key). Falls back to
+    the scan when a data file has no bound for the column (metrics off / missing)."""
+    files, missing, upper = spark.sql(
+        f"SELECT COUNT(*), COUNT_IF(readable_metrics.{_q(sk_col)}.upper_bound IS NULL), "
+        f"MAX(readable_metrics.{_q(sk_col)}.upper_bound) FROM {target}.files WHERE content = 0").first()
+    if files == 0:
+        return 0
+    if missing == 0 and upper is not None:
+        return int(upper)
     return spark.sql(f"SELECT COALESCE(MAX({_q(sk_col)}), 0) FROM {target}").first()[0]
 
 
@@ -95,6 +114,10 @@ def _stage(spark: SparkSession, view: str, keys: Sequence[str], batch_id: str,
     hash_cols = list(hash_cols) if hash_cols else [c for c in business if c not in keys and c not in hash_exclude]
 
     source = view
+    if dedup_order and DEDUP_ONLY_IF_DUPLICATES:
+        rows, keys_n = spark.sql(f"SELECT COUNT(*), COUNT(DISTINCT {_cols(keys)}) FROM {view}").first()
+        if rows == keys_n:
+            dedup_order = None   # every key once: nothing to de-duplicate
     if dedup_order:   # ROW_NUMBER per key, keep row 1
         source = (f"(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY {_cols(keys)} ORDER BY {dedup_order}) "
                   f"AS __rn FROM {view}) WHERE __rn = 1)")
@@ -111,12 +134,19 @@ def _stage(spark: SparkSession, view: str, keys: Sequence[str], batch_id: str,
 
 
 def _create_if_missing(spark: SparkSession, target: str, select_sql: str,
-                       partition_by: Optional[Sequence[str]]) -> bool:
+                       partition_by: Optional[Sequence[str]], properties: Optional[dict] = None,
+                       sort_by: Optional[Sequence[str]] = None) -> bool:
     """Step 2: create the target table (no rows) with the columns of select_sql if it does not exist yet.
+    sort_by: write order of the new table (ALTER TABLE ... WRITE ORDERED BY). The SCD patterns pass the natural
+    key: each data file then holds a narrow key range, so a MERGE touches fewer files and a key lookup skips files
+    by their min / max (tuning SQL-2, TU-010: MERGE 22.3 s -> 16.3 s, lookup 0.31 s -> 0.16 s).
     Returns True when the table was just created (= first load)."""
     if spark.catalog.tableExists(target):
         return False
-    return Jdbc.create_table(spark, target, spark.sql(select_sql).schema, partition_by)
+    created = Jdbc.create_table(spark, target, spark.sql(select_sql).schema, partition_by, properties)
+    if created and sort_by:
+        spark.sql(f"ALTER TABLE {target} WRITE ORDERED BY {_cols(sort_by)}")
+    return created
 
 
 def _existing(keys: Sequence[str], target: str, where: str = "") -> str:
@@ -127,16 +157,27 @@ def _existing(keys: Sequence[str], target: str, where: str = "") -> str:
 
 def _new_or_changed(keys: Sequence[str]) -> str:
     """SQL piece (after _existing): keep only new keys (no match in e) or rows whose _row_hash differs.
-    Unchanged rows are left out of the MERGE, because Iceberg (copy-on-write) would rewrite their files for nothing."""
+    Unchanged rows are left out of the MERGE: they would only add rewritten files / delete files for nothing."""
     return f"e.{_q(keys[0])} IS NULL OR e._row_hash <> s._row_hash"
 
 
-def _materialize(spark: SparkSession, sql: str, view: str) -> str:
-    """Step 3: compute sql ONCE and register it as temp view `view` (the MERGE source).
+def _materialize(spark: SparkSession, sql: str, view: str) -> int:
+    """Step 3: compute sql ONCE, register it as temp view `view` (the MERGE source) and return its row count.
     localCheckpoint() freezes the result: the MERGE does not re-read the table it is writing, and the surrogate
-    keys numbered by ROW_NUMBER() do not change between two evaluations."""
-    spark.sql(sql).localCheckpoint().createOrReplaceTempView(view)
-    return view
+    keys numbered by ROW_NUMBER() do not change between two evaluations. The count is cheap (the rows are already
+    computed); 0 means nothing is new or changed and the caller skips the MERGE (see _no_changes)."""
+    df = spark.sql(sql).localCheckpoint()
+    df.createOrReplaceTempView(view)
+    return df.count()
+
+
+def _no_changes(rows: int, target: str) -> bool:
+    """True when the MERGE source is empty. Skipping the MERGE then saves its planning + target scan, and avoids an
+    empty Iceberg commit (each no-op MERGE still added a snapshot, measured 2026-11-28, tuning TU-001)."""
+    if rows == 0:
+        print(f"  · {target}: no new or changed rows, MERGE skipped")
+        return True
+    return False
 
 
 # ============================================================================ job log / date loop helpers
@@ -250,7 +291,7 @@ def append(spark: SparkSession, view: str, target: str, batch_id: str,
 # ============================================================================ incremental update (facts)
 def merge_upsert(spark: SparkSession, view: str, target: str, keys: Sequence[str], batch_id: str,
                  partition_by: Optional[Sequence[str]] = None, target_filter: Optional[str] = None,
-                 hash_cols: Optional[Sequence[str]] = None, dedup_order: Optional[str] = None) -> None:
+                 hash_cols: Optional[Sequence[str]] = None, dedup_order: Optional[str] = None) -> int:
     """Incremental update with MERGE INTO: new keys are inserted, rows whose content changed are updated, all other
     target rows (unchanged, or not in the view) stay as they are. Nothing is deleted.
     Note: not used by any job since 2026-11-26 (fact_transaction and fact_merchant_transaction moved to
@@ -269,8 +310,11 @@ def merge_upsert(spark: SparkSession, view: str, target: str, keys: Sequence[str
     _create_if_missing(spark, target, f"SELECT {_cols(cols)} FROM {view}__staged", partition_by)
     # 3. keep only new / changed rows (compared with the target, restricted by target_filter)
     where = f"WHERE {target_filter}" if target_filter else ""
-    source = _materialize(spark, f"SELECT s.* FROM {view}__staged s "
-                                 f"{_existing(keys, target, where)} WHERE {_new_or_changed(keys)}", f"{view}__merge")
+    source = f"{view}__merge"
+    rows = _materialize(spark, f"SELECT s.* FROM {view}__staged s "
+                               f"{_existing(keys, target, where)} WHERE {_new_or_changed(keys)}", source)
+    if _no_changes(rows, target):
+        return 0
     # 4. MERGE: matched = changed → update every non-key column; not matched = new → insert
     on = _on(keys) + (f" AND {target_filter}" if target_filter else "")
     spark.sql(f"""
@@ -282,12 +326,13 @@ def merge_upsert(spark: SparkSession, view: str, target: str, keys: Sequence[str
         WHEN NOT MATCHED THEN
             INSERT ({_cols(cols)}) VALUES ({_cols(cols, 's.')})
     """)
+    return rows
 
 
 # ============================================================================ SCD type 1
 def scd1(spark: SparkSession, view: str, target: str, keys: Sequence[str], batch_id: str,
          sk_col: Optional[str] = None, hash_cols: Optional[Sequence[str]] = None,
-         dedup_order: Optional[str] = None) -> None:
+         dedup_order: Optional[str] = None) -> int:
     """SCD type 1: one row per key, a change simply overwrites the row (no history).
 
     Args:
@@ -301,15 +346,19 @@ def scd1(spark: SparkSession, view: str, target: str, keys: Sequence[str], batch
     cols = ([sk_col] if sk_col else []) + business + TECH_COLUMNS
     sk_expr = "CAST(NULL AS BIGINT)"
     if sk_col:
-        _create_if_missing(spark, target, f"SELECT CAST(NULL AS BIGINT) AS {_q(sk_col)}, * FROM {view}__staged", None)
+        _create_if_missing(spark, target, f"SELECT CAST(NULL AS BIGINT) AS {_q(sk_col)}, * FROM {view}__staged", None,
+                           SCD_TABLE_PROPERTIES, sort_by=keys)
         # number only the keys that are not in the target yet (e.key IS NULL), so there are no gaps
         sk_expr = (f"CASE WHEN e.{_q(keys[0])} IS NULL THEN {_max_sk(spark, target, sk_col)} + ROW_NUMBER() OVER "
                    f"(PARTITION BY e.{_q(keys[0])} IS NULL ORDER BY {_cols(keys, 's.')}) END")
     else:
-        _create_if_missing(spark, target, f"SELECT * FROM {view}__staged", None)
+        _create_if_missing(spark, target, f"SELECT * FROM {view}__staged", None, SCD_TABLE_PROPERTIES, sort_by=keys)
     # 3. only new / changed rows, with their new surrogate key in __sk
-    source = _materialize(spark, f"SELECT s.*, {sk_expr} AS __sk FROM {view}__staged s "
-                                 f"{_existing(keys, target)} WHERE {_new_or_changed(keys)}", f"{view}__merge")
+    source = f"{view}__merge"
+    rows = _materialize(spark, f"SELECT s.*, {sk_expr} AS __sk FROM {view}__staged s "
+                               f"{_existing(keys, target)} WHERE {_new_or_changed(keys)}", source)
+    if _no_changes(rows, target):
+        return 0
     # 4. MERGE: changed → overwrite the attributes (the sk is kept); new → insert with __sk
     insert_values = ", ".join("s.__sk" if c == sk_col else f"s.{_q(c)}" for c in cols)
     spark.sql(f"""
@@ -321,12 +370,13 @@ def scd1(spark: SparkSession, view: str, target: str, keys: Sequence[str], batch
         WHEN NOT MATCHED THEN
             INSERT ({_cols(cols)}) VALUES ({insert_values})
     """)
+    return rows
 
 
 # ============================================================================ SCD type 2
 def scd2(spark: SparkSession, view: str, target: str, keys: Sequence[str], sk_col: str, cob_dt: date,
          batch_id: str, hash_cols: Optional[Sequence[str]] = None, dedup_order: Optional[str] = None,
-         initial_valid_from: str = INITIAL_VALID_FROM) -> None:
+         initial_valid_from: str = INITIAL_VALID_FROM) -> int:
     """SCD type 2: full history, one row per VERSION of a key.
 
     Target columns: sk_col (a new value per version), business columns, valid_from, valid_to, is_current, technical.
@@ -339,7 +389,8 @@ def scd2(spark: SparkSession, view: str, target: str, keys: Sequence[str], sk_co
                             is updated in place instead
         unchanged         → nothing
     Keys missing from the view stay open (deletions are not tracked). Dates must be loaded in order: a cob_dt older
-    than the newest version is refused, because it would rewrite history.
+    than the newest version is refused, because it would rewrite history — use scd2_replay() for that (run_silver.py
+    switches to it by itself for a back-dated scd2 load).
 
     Args:
         keys:      natural key, e.g. ["customer_id"].
@@ -354,13 +405,13 @@ def scd2(spark: SparkSession, view: str, target: str, keys: Sequence[str], sk_co
         SELECT CAST(NULL AS BIGINT) AS {_q(sk_col)}, {_cols(business)},
                CAST(NULL AS DATE) AS valid_from, CAST(NULL AS DATE) AS valid_to, CAST(NULL AS BOOLEAN) AS is_current,
                {_cols(TECH_COLUMNS)}
-        FROM {staged}""", None)
+        FROM {staged}""", None, SCD_TABLE_PROPERTIES, sort_by=keys)
     # guard: never load a date older than the newest version
     if not created:
         latest = scd2_latest_version(spark, target, initial_valid_from)
         if latest and cob_dt < latest:
             raise RuntimeError(f"SCD2 {target}: cob_dt {cob_dt} is older than the latest version ({latest}); "
-                               f"load dates in order")
+                               f"load dates in order (or replay the history with scd2_replay)")
     cob = f"DATE '{cob_dt}'"
     new_from = f"DATE '{initial_valid_from}'" if created else cob   # valid_from of the versions inserted now
     max_sk = _max_sk(spark, target, sk_col)
@@ -380,7 +431,8 @@ def scd2(spark: SparkSession, view: str, target: str, keys: Sequence[str], sk_co
     #    b) merge key __mk_<key> = NULL     → never matches → inserted as the new version (gets a new sk in __sk)
     merge_key_null = ", ".join(f"CAST(NULL AS {spark.table(staged).schema[k].dataType.simpleString()}) AS "
                                f"{_q('__mk_' + k)}" for k in keys)
-    source = _materialize(spark, f"""
+    source = f"{view}__merge"
+    rows = _materialize(spark, f"""
         -- a) existing keys that changed: matches the current version (close it, or update it in place)
         SELECT {', '.join(f"{_q(k)} AS {_q('__mk_' + k)}" for k in keys)}, ch.*, CAST(NULL AS BIGINT) AS __sk
         FROM {view}__changes ch WHERE NOT __is_new
@@ -388,7 +440,9 @@ def scd2(spark: SparkSession, view: str, target: str, keys: Sequence[str], sk_co
         -- b) rows to insert as a new version: new keys + changed keys whose current version started before cob_dt
         SELECT {merge_key_null}, ch.*, {max_sk} + ROW_NUMBER() OVER (ORDER BY {_cols(keys, 'ch.')}) AS __sk
         FROM {view}__changes ch WHERE __is_new OR __cur_from < {cob}
-    """, f"{view}__merge")
+    """, source)
+    if _no_changes(rows, target):
+        return 0
 
     # 5. MERGE: same-day version → update in place; older current version → close; NULL merge key → insert
     spark.sql(f"""
@@ -405,12 +459,125 @@ def scd2(spark: SparkSession, view: str, target: str, keys: Sequence[str], sk_co
             VALUES (s.__sk, {_cols(business, 's.')}, {new_from}, DATE '{END_OF_TIME}', true,
                     {_cols(TECH_COLUMNS, 's.')})
     """)
+    return rows
+
+
+def scd2_replay(spark: SparkSession, view: str, target: str, keys: Sequence[str], sk_col: str, from_dt: date,
+                batch_id: str, hash_cols: Optional[Sequence[str]] = None, dedup_order: Optional[str] = None,
+                initial_valid_from: str = INITIAL_VALID_FROM) -> int:
+    """SCD type 2 BACK-DATED reload: rebuild every version from from_dt on, in ONE MERGE (tuning BD-4, TU-026).
+
+    scd2() loads one date at a time and refuses a date older than the newest version. To correct an old date the
+    history from that date on must be rebuilt: before this function, roll the table back and run scd2() for every
+    later date again (one MERGE per date). Here all dates are compared at once:
+
+        view      state of every key on EVERY date to replay (column cob_dt), from from_dt up to the newest date
+                  that must stay loaded. A key missing on a date stays open (same rule as scd2()).
+        base      the version valid on from_dt - 1 = where the replay continues from
+        versions  per key, ordered by cob_dt: a version starts on each date whose _row_hash differs from the
+                  previous date (the first date is compared with base); valid_to = next start - 1, the last one
+                  stays open (9999-12-31, is_current)
+        MERGE     versions starting on / after from_dt that are no longer wanted → DELETE; same (key, valid_from)
+                  with other values → UPDATE in place (the surrogate key is kept); new ones → INSERT (new sk);
+                  base version → valid_to / is_current updated. Unchanged rows are left out: a re-run writes 0 rows.
+    The result is the same version history as scd2() run date by date (surrogate keys of new versions may differ).
+    Returns the rows sent to the MERGE (0 = nothing changed). from_dt must be after the first load of the table
+    (versions from INITIAL_VALID_FROM cannot be rebuilt: reload the table from scratch instead).
+    """
+    if not spark.catalog.tableExists(target):
+        raise RuntimeError(f"SCD2 replay: {target} does not exist; load it date by date first")
+    first_load = spark.sql(f"SELECT MIN(cob_dt) FROM {target} "
+                           f"WHERE valid_from = DATE '{initial_valid_from}'").first()[0]
+    if first_load is not None and from_dt <= first_load:
+        raise RuntimeError(f"SCD2 replay: from_dt {from_dt} must be after the first load ({first_load})")
+    # 1. stage: one row per key AND date (cob_dt is part of the de-duplication key, not of the hash)
+    business = _stage(spark, view, list(keys) + ["cob_dt"], batch_id, hash_cols, dedup_order,
+                      hash_exclude=DIM_NOT_HASHED)
+    staged = f"{view}__staged"
+    fd, prev = f"DATE '{from_dt}'", f"date_sub(DATE '{from_dt}', 1)"
+    k, on_k = _cols(keys), (lambda a, b: _on(keys, a, b))
+    attrs = [c for c in business if c not in keys]
+    max_sk = _max_sk(spark, target, sk_col)
+
+    # 2. new versions from from_dt on: a start = first date of a key, or a hash different from the previous date
+    spark.sql(f"""
+        CREATE OR REPLACE TEMP VIEW {view}__versions AS
+        WITH base AS (
+            SELECT {k}, _row_hash AS __base_hash FROM {target}
+            WHERE valid_from <= {prev} AND valid_to >= {prev}),
+        seq AS (
+            SELECT s.*, COALESCE(LAG(s._row_hash) OVER (PARTITION BY {_cols(keys, 's.')} ORDER BY s.cob_dt),
+                                 b.__base_hash) AS __prev_hash
+            FROM {staged} s LEFT JOIN base b ON {on_k('b', 's')}),
+        starts AS (
+            SELECT * FROM seq WHERE __prev_hash IS NULL OR __prev_hash <> _row_hash)
+        SELECT {_cols(business)}, _row_hash, _batch_id, _updated_at, cob_dt AS valid_from,
+               COALESCE(date_sub(LEAD(cob_dt) OVER (PARTITION BY {k} ORDER BY cob_dt), 1),
+                        DATE '{END_OF_TIME}') AS valid_to,
+               LEAD(cob_dt) OVER (PARTITION BY {k} ORDER BY cob_dt) IS NULL AS is_current
+        FROM starts""")
+
+    # 3. MERGE source: compare with the versions already in the target from from_dt - 1 on
+    cmp_cols = attrs + ["_row_hash", "valid_to", "is_current"]
+    differs = " OR ".join(f"NOT (n.{_q(c)} <=> e.{_q(c)})" for c in cmp_cols)
+    source = f"{view}__merge"
+    rows = _materialize(spark, f"""
+        WITH e AS (SELECT * FROM {target} WHERE valid_to >= {prev}),
+        first_start AS (SELECT {k}, MIN(valid_from) AS __first FROM {view}__versions GROUP BY {k}),
+        -- a) the base version (started before from_dt): only valid_to / is_current can change
+        base_upd AS (
+            SELECT e.{_q(sk_col)} AS __mk_sk, 'B' AS __act, e.{_q(sk_col)} AS __sk,
+                   {_cols(business, 'e.')}, e._row_hash, '{batch_id}' AS _batch_id, current_timestamp() AS _updated_at,
+                   e.valid_from,
+                   COALESCE(date_sub(f.__first, 1), DATE '{END_OF_TIME}') AS valid_to, f.__first IS NULL AS is_current
+            FROM e LEFT JOIN first_start f ON {on_k('f', 'e')}
+            WHERE e.valid_from < {fd}
+              AND (NOT (e.valid_to <=> COALESCE(date_sub(f.__first, 1), DATE '{END_OF_TIME}'))
+                   OR NOT (e.is_current <=> (f.__first IS NULL)))),
+        -- b) versions from from_dt on: delete / update in place / insert
+        cmp AS (
+            SELECT n.*, e.{_q(sk_col)} AS __e_sk, e.valid_from AS __e_from,
+                   CASE WHEN n.valid_from IS NULL THEN 'D'
+                        WHEN e.valid_from IS NULL THEN 'I'
+                        WHEN {differs} THEN 'U' END AS __act
+            FROM {view}__versions n
+            FULL OUTER JOIN (SELECT * FROM e WHERE valid_from >= {fd}) e
+              ON {on_k('n', 'e')} AND n.valid_from = e.valid_from)
+        SELECT __mk_sk, __act, __sk, {_cols(business)}, _row_hash, _batch_id, _updated_at, valid_from, valid_to,
+               is_current
+        FROM base_upd
+        UNION ALL
+        SELECT __e_sk AS __mk_sk, __act,
+               CASE WHEN __act = 'I' THEN {max_sk} + ROW_NUMBER() OVER (PARTITION BY __act = 'I' ORDER BY {k}, valid_from)
+                    ELSE __e_sk END AS __sk,
+               {_cols(business)}, _row_hash, _batch_id, _updated_at, valid_from, valid_to, is_current
+        FROM cmp WHERE __act IS NOT NULL
+    """, source)
+    if _no_changes(rows, target):
+        return 0
+    spark.sql(f"""
+        MERGE INTO {target} t
+        USING {source} s
+        ON t.{_q(sk_col)} = s.__mk_sk
+        WHEN MATCHED AND s.__act = 'D' THEN DELETE
+        WHEN MATCHED AND s.__act = 'B' THEN
+            UPDATE SET t.valid_to = s.valid_to, t.is_current = s.is_current,
+                       t._batch_id = s._batch_id, t._updated_at = s._updated_at
+        WHEN MATCHED THEN
+            UPDATE SET {', '.join(f"t.{_q(c)} = s.{_q(c)}" for c in attrs + TECH_COLUMNS)},
+                       t.valid_to = s.valid_to, t.is_current = s.is_current
+        WHEN NOT MATCHED AND s.__act = 'I' THEN
+            INSERT ({_q(sk_col)}, {_cols(business)}, valid_from, valid_to, is_current, {_cols(TECH_COLUMNS)})
+            VALUES (s.__sk, {_cols(business, 's.')}, s.valid_from, s.valid_to, s.is_current,
+                    {_cols(TECH_COLUMNS, 's.')})
+    """)
+    return rows
 
 
 # ============================================================================ SCD type 3
 def scd3(spark: SparkSession, view: str, target: str, keys: Sequence[str], scd3_cols: Sequence[str],
          cob_dt: date, batch_id: str, sk_col: Optional[str] = None, compare: Optional[Dict[str, str]] = None,
-         hash_cols: Optional[Sequence[str]] = None, dedup_order: Optional[str] = None) -> None:
+         hash_cols: Optional[Sequence[str]] = None, dedup_order: Optional[str] = None) -> int:
     """SCD type 3: one row per key; for every column c in scd3_cols the PREVIOUS value is kept in prev_<c>.
 
     When c changes: prev_<c> = old value of c, c = new value, prev_changed_dt = cob_dt. Other columns behave like
@@ -434,14 +601,17 @@ def scd3(spark: SparkSession, view: str, target: str, keys: Sequence[str], scd3_
     sk_select = f"CAST(NULL AS BIGINT) AS {_q(sk_col)}, " if sk_col else ""
     _create_if_missing(spark, target, f"""
         SELECT {sk_select}{_cols(business)}, {prev_select}, CAST(NULL AS DATE) AS prev_changed_dt, {_cols(TECH_COLUMNS)}
-        FROM {staged}""", None)
+        FROM {staged}""", None, SCD_TABLE_PROPERTIES, sort_by=keys)
     sk_expr = "CAST(NULL AS BIGINT)"
     if sk_col:   # number only the keys not in the target yet
         sk_expr = (f"CASE WHEN e.{_q(keys[0])} IS NULL THEN {_max_sk(spark, target, sk_col)} + ROW_NUMBER() OVER "
                    f"(PARTITION BY e.{_q(keys[0])} IS NULL ORDER BY {_cols(keys, 's.')}) END")
     # 3. only new / changed rows
-    source = _materialize(spark, f"SELECT s.*, {sk_expr} AS __sk FROM {staged} s "
-                                 f"{_existing(keys, target)} WHERE {_new_or_changed(keys)}", f"{view}__merge")
+    source = f"{view}__merge"
+    rows = _materialize(spark, f"SELECT s.*, {sk_expr} AS __sk FROM {staged} s "
+                               f"{_existing(keys, target)} WHERE {_new_or_changed(keys)}", source)
+    if _no_changes(rows, target):
+        return 0
     # 4. UPDATE SET list. In a MERGE every right-hand side reads the OLD target values, so prev_<c> receives the
     #    value of c before this update. <=> = null-safe equality (NULL <=> NULL is true).
     changed = {c: f"NOT (t.{_q(compare[c])} <=> s.{_q(compare[c])})" for c in scd3_cols}
@@ -464,3 +634,4 @@ def scd3(spark: SparkSession, view: str, target: str, keys: Sequence[str], scd3_
         WHEN NOT MATCHED THEN
             INSERT ({_cols(insert_cols)}) VALUES ({', '.join(insert_vals)})
     """)
+    return rows

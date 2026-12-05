@@ -17,10 +17,18 @@ import csv
 import fnmatch
 import io
 import os
+import tempfile
 from datetime import date, datetime
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from common.jdbc import Jdbc
+
+# Big CSV files (tuning TU-004): from this total size on, Sftp.read() does NOT parse the file on the driver
+# (Python list → createDataFrame needs several times the file size in driver memory). The file is downloaded to a
+# local temp file, copied to MinIO (STAGING_URI, overwritten by the next run of the same file) and read by the
+# executors with spark.read.csv. Smaller files and Excel files keep the simple driver path.
+SPARK_CSV_MIN_BYTES = 32 * 1024 * 1024
+STAGING_URI = "s3a://lakehouse/_staging/sftp"
 
 # Mapping of "<source_domain>.<source_table>" → remote SFTP file specification
 SFTP_SPECS: Dict[str, Dict[str, object]] = {
@@ -205,6 +213,9 @@ class Sftp:
 
     def _read_file_bytes(self, sftp, remote_path: str, spec: Dict[str, object]) -> Tuple[List[str], List[Tuple[Optional[str], ...]]]:
         with sftp.open(remote_path, "rb") as f:
+            # prefetch() requests all blocks at once instead of one round trip per 32 KB block
+            # (1.5 MB card_txn file: 0.37 s → 0.11 s, tuning TU-002)
+            f.prefetch()
             raw = f.read()
         fmt = str(spec["file_format"]).lower()
         if fmt == "csv":
@@ -225,7 +236,9 @@ class Sftp:
              where: Optional[str] = None):
         """Read one SFTP file (for cob_dt) or all matching files (cob_dt=None, init/full) into a Spark DataFrame.
 
-        All columns are staged as StringType on the driver, then cast via Jdbc.apply_schema(df, schema).
+        All columns are read as StringType, then cast via Jdbc.apply_schema(df, schema). CSV files of
+        SPARK_CSV_MIN_BYTES or more go through MinIO + spark.read.csv (_read_csv_with_spark); the others are parsed
+        on the driver.
         """
         from pyspark.sql.types import StringType, StructField, StructType
 
@@ -235,6 +248,11 @@ class Sftp:
 
         with self.connect() as (_, sftp):
             paths = self._resolve_remote_paths(sftp, spec, cob_dt=cob_dt)
+            if (str(spec["file_format"]).lower() == "csv"
+                    and sum(sftp.stat(p).st_size for p in paths) >= SPARK_CSV_MIN_BYTES):
+                df = self._read_csv_with_spark(spark, sftp, source_table, paths)
+                df = Jdbc.apply_schema(df, schema)
+                return df.filter(where) if where else df
             for remote_path in paths:
                 file_headers, file_rows = self._read_file_bytes(sftp, remote_path, spec)
                 if headers is None:
@@ -250,3 +268,51 @@ class Sftp:
         if where:
             df = df.filter(where)
         return df
+
+    @staticmethod
+    def _csv_header(sftp, remote_path: str) -> List[str]:
+        """Normalized header of a remote CSV file (reads only its first line)."""
+        with sftp.open(remote_path, "rb") as f:
+            line = f.readline()
+        if isinstance(line, bytes):
+            line = line.decode("utf-8-sig")
+        return [_normalize_header(h) for h in next(csv.reader([line.lstrip("﻿")]))]
+
+    def _read_csv_with_spark(self, spark, sftp, source_table: str, paths: List[str]):
+        """Big CSV path (TU-004): every file → local temp file (paramiko get, pipelined) → MinIO staging object
+        (Hadoop FileSystem copy, the temp file is deleted) → spark.read.csv on the executors.
+        Same result as the driver path: header names normalized, every column a string, empty cell = NULL,
+        blank / all-empty rows dropped, header must be equal in every file."""
+        from pyspark.sql.types import StringType, StructField, StructType
+
+        jvm = spark._jvm
+        hadoop_conf = spark._jsc.hadoopConfiguration()
+        headers: Optional[List[str]] = None
+        uris: List[str] = []
+        for remote_path in paths:
+            file_headers = self._csv_header(sftp, remote_path)
+            if headers is None:
+                headers = file_headers
+            elif file_headers != headers:
+                raise ValueError(f"header mismatch in {remote_path}: got {file_headers}, expected {headers}")
+            uri = f"{STAGING_URI}/{source_table.replace('.', '/')}/{os.path.basename(remote_path)}"
+            fd, local = tempfile.mkstemp(suffix=".csv")
+            os.close(fd)
+            try:
+                sftp.get(remote_path, local)
+                # FileUtil.copy streams the file (S3A's own copyFromLocalFile fails on a temp-file path:
+                # "Cannot get relative path for URI file:///tmp/...")
+                src = jvm.org.apache.hadoop.fs.Path(f"file://{local}")
+                dst = jvm.org.apache.hadoop.fs.Path(uri)
+                jvm.org.apache.hadoop.fs.FileUtil.copy(src.getFileSystem(hadoop_conf), src,
+                                                       dst.getFileSystem(hadoop_conf), dst, True, True, hadoop_conf)
+            finally:
+                if os.path.exists(local):
+                    os.remove(local)
+            uris.append(uri)
+        assert headers is not None
+        raw_schema = StructType([StructField(col, StringType(), True) for col in headers])
+        # header=true + explicit schema: the header line is skipped and columns are taken by position
+        df = (spark.read.option("header", "true").option("encoding", "UTF-8").option("mode", "PERMISSIVE")
+              .schema(raw_schema).csv(uris))
+        return df.dropna(how="all")

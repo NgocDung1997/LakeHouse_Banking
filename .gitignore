@@ -18,3 +18,6 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Claude Code personal settings (team settings in .claude/settings.json are committed)
+.claude/settings.local.json

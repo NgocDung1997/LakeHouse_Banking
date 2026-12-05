@@ -1,0 +1,132 @@
+"""
+TC-4 — gold c360_customer_snapshot re-reads 30 days of silver fact_transaction for EVERY date → tuning TU-006.
+
+Problem: the `txn` CTE of gold__c360__c360_customer_snapshot aggregates silver.base.fact_transaction over a 30-day
+window (cob_dt-29 .. cob_dt) and joins dim_party, for every date it builds: each transaction row is read and
+joined 30 times (a 30-day full load reads the fact 900 times in total).
+Fix: the CTE sums gold.common.agg_party_cashflow_daily (already one row per customer x channel x day, built daily
+by its own job) over the same window. Same result: txn_cnt = all statuses; NULLIF(SUM(..), 0) gives NULL like the
+old SUM(CASE .. END) when a customer had no successful IN / OUT transaction (amounts are always > 0).
+
+Fake data: fake_data/fake_silver.py (200k customers, 1M transactions per day x 35 days, cashflow built from them).
+Bench: the c360 SQL for the last 5 fake dates (2026-10-31 .. 11-04), each written with overwrite_where into
+gold.perf.c360_customer_snapshot_<variant>, silver.base / gold.common replaced by silver.perf / gold.perf.
+    before → the old txn CTE (OLD_TXN below, the YAML text before TU-006)
+    after  → the YAML as it is now
+`compare` checks that both variants produced exactly the same rows.
+
+Run (spark-client-dungafk):
+    spark-submit /home/spark/jobs/tuning/tc4_c360_from_cashflow.py --variant before
+    spark-submit /home/spark/jobs/tuning/tc4_c360_from_cashflow.py --variant after
+    spark-submit /home/spark/jobs/tuning/tc4_c360_from_cashflow.py --variant compare
+"""
+import argparse
+import importlib.util
+import os
+import sys
+import textwrap
+
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # jobs/
+from common.dates import run_stamp  # noqa: E402
+from common.load_patterns import overwrite_where  # noqa: E402
+from tuning.perf_common import (GOLD_NS, JOBS_DIR, SILVER_NS, banner, bench, cores, perf_dates,  # noqa: E402
+                                spark_session)
+
+YAML_PATH = os.path.join(JOBS_DIR, "gold", "c360", "gold__c360__c360_customer_snapshot.yaml")
+NEW_TXN = textwrap.dedent("""    txn AS (
+        SELECT
+            customer_id,
+            CAST(SUM(txn_cnt) AS BIGINT)                        AS txn_cnt_30d,
+            CAST(NULLIF(SUM(in_amount), 0) AS DECIMAL(20,2))    AS txn_in_amt_30d,
+            CAST(NULLIF(SUM(out_amount), 0) AS DECIMAL(20,2))   AS txn_out_amt_30d,
+            MAX(cob_dt)                                         AS last_txn_dt
+        FROM gold.common.agg_party_cashflow_daily
+        WHERE cob_dt BETWEEN date_sub(DATE '{cob_dt}', 29) AND DATE '{cob_dt}'
+        GROUP BY customer_id
+    )""")
+OLD_TXN = textwrap.dedent("""    txn AS (
+        SELECT
+            dp.customer_id,
+            CAST(COUNT(*) AS BIGINT)                                                                            AS txn_cnt_30d,
+            CAST(SUM(CASE WHEN t.transaction_status = 'SUCCESS' AND t.direction = 'IN'  THEN t.amount END) AS DECIMAL(20,2)) AS txn_in_amt_30d,
+            CAST(SUM(CASE WHEN t.transaction_status = 'SUCCESS' AND t.direction = 'OUT' THEN t.amount END) AS DECIMAL(20,2)) AS txn_out_amt_30d,
+            MAX(t.cob_dt)                                                                                       AS last_txn_dt
+        FROM silver.base.fact_transaction t
+        INNER JOIN silver.base.dim_party dp
+          ON dp.party_sk = t.party_sk
+        WHERE t.cob_dt BETWEEN date_sub(DATE '{cob_dt}', 29) AND DATE '{cob_dt}'
+        GROUP BY dp.customer_id
+    )""")
+
+
+def _perf(sql: str) -> str:
+    return sql.replace("silver.base.", f"{SILVER_NS}.").replace("gold.common.", f"{GOLD_NS}.")
+
+
+def c360_source(variant: str):
+    """source: of the YAML (after) or with the old txn CTE (before), pointed at the perf namespaces. The SQL holds
+    {lookup.<name>} placeholders (TU-011): render it with run_gold.render + lookup_literals like the real job."""
+    with open(YAML_PATH, encoding="utf-8") as f:
+        src = yaml.safe_load(f)["source"]
+    sql = src["sql"]
+    if NEW_TXN not in sql:
+        raise RuntimeError("the txn CTE of the c360 YAML is not NEW_TXN any more: update this bench")
+    if variant == "before":
+        sql = sql.replace(NEW_TXN, OLD_TXN)
+    return {"sql": _perf(sql), "lookups": {n: _perf(q) for n, q in (src.get("lookups") or {}).items()}}
+
+
+def _run_gold():
+    spec = importlib.util.spec_from_file_location("run_gold", os.path.join(JOBS_DIR, "gold", "run_gold.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def target(variant: str) -> str:
+    return f"{GOLD_NS}.c360_customer_snapshot_{variant}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    parser.add_argument("--variant", choices=["before", "after", "compare"], required=True)
+    parser.add_argument("--days", type=int, default=35, help="fake days generated by fake_silver.py")
+    parser.add_argument("--dates", type=int, default=5, help="how many of the last fake dates to build")
+    parser.add_argument("--runs", type=int, default=3)
+    args = parser.parse_args()
+    dates = perf_dates(args.days)[-args.dates:]
+
+    spark = spark_session("tc4")
+    try:
+        if args.variant == "compare":
+            a, b = target("before"), target("after")
+            cols = "cob_dt, customer_id, account_cnt, total_balance, loan_cnt, loan_outstanding, txn_cnt_30d, " \
+                   "txn_in_amt_30d, txn_out_amt_30d, last_txn_dt"
+            only_a = spark.sql(f"SELECT {cols} FROM {a} EXCEPT ALL SELECT {cols} FROM {b}").count()
+            only_b = spark.sql(f"SELECT {cols} FROM {b} EXCEPT ALL SELECT {cols} FROM {a}").count()
+            total = spark.table(b).count()
+            print(f"TC-4 compare: {total:,} rows; only in before: {only_a}, only in after: {only_b} "
+                  f"→ {'IDENTICAL' if only_a == only_b == 0 else 'DIFFERENT'}")
+            return 0 if only_a == only_b == 0 else 1
+
+        src, rg = c360_source(args.variant), _run_gold()
+        banner(f"TC-4 {args.variant}: c360 for {dates[0]} .. {dates[-1]} ({len(dates)} dates) → {target(args.variant)} "
+               f"(spark.cores.max={cores(spark)})")
+
+        def run():
+            for d in dates:
+                spark.sql(rg.render(src["sql"], d, rg.lookup_literals(spark, src, d)))                     .createOrReplaceTempView("c360_view")
+                overwrite_where(spark, "c360_view", target(args.variant), f"cob_dt = DATE '{d}'",
+                                f"c360_customer_snapshot_{run_stamp()}", partition_by=["cob_dt"])
+            return f"{len(dates)} dates"
+
+        bench(f"TC-4 {args.variant}", run, args.runs)
+    finally:
+        spark.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

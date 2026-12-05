@@ -1,6 +1,6 @@
 """
 File checks for bronze_tables.csv / bronze_columns.csv — no database needed.
-Every message starts with its known-issue ID (known_issues/README.md, category "Validate").
+Every message starts with its known-issue ID (docs/known_issues.md, category "Validate").
 """
 import argparse
 import os

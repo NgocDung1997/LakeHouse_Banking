@@ -5,7 +5,7 @@ job_description:
     - silver__base__dim_party
     - silver__base__fact_account_balance
     - silver__base__fact_loan_balance
-    - silver__base__fact_transaction
+    - gold__common__agg_party_cashflow_daily
   job_param:
     - cob_dt
 
@@ -13,6 +13,10 @@ source:
   type: spark
   main_table: silver.base.fact_account_balance
   period: daily
+  # one value per date, computed before the SQL and pasted as a literal ({lookup.<name>}): the fact is then
+  # pruned to one partition instead of joined on a run-time value (tuning SQL-3, TU-011)
+  lookups:
+    loan_as_of_dt: SELECT MAX(cob_dt) FROM silver.base.fact_loan_balance WHERE cob_dt <= DATE '{cob_dt}'
   sql: |
     WITH party AS (
         SELECT
@@ -36,11 +40,6 @@ source:
         WHERE cob_dt = DATE '{cob_dt}'
         GROUP BY customer_id
     ),
-    loan_dt AS (
-        SELECT MAX(cob_dt) AS loan_as_of_dt
-        FROM silver.base.fact_loan_balance
-        WHERE cob_dt <= DATE '{cob_dt}'
-    ),
     loan AS (
         SELECT
             b.customer_id,
@@ -50,22 +49,22 @@ source:
             MAX(b.debt_group)                               AS worst_debt_group,
             MAX(b.cob_dt)                                   AS loan_as_of_dt
         FROM silver.base.fact_loan_balance b
-        INNER JOIN loan_dt d
-          ON b.cob_dt = d.loan_as_of_dt
+        WHERE b.cob_dt = {lookup.loan_as_of_dt}
         GROUP BY b.customer_id
     ),
+    -- 30-day activity from the daily cashflow aggregate (one row per customer x channel x day), not from the
+    -- transaction fact: each day is aggregated once by its own job instead of 30 times here (tuning TU-006).
+    -- NULLIF(.., 0) keeps the old result: NULL when there was no successful IN / OUT transaction (amounts > 0).
     txn AS (
         SELECT
-            dp.customer_id,
-            CAST(COUNT(*) AS BIGINT)                                                                            AS txn_cnt_30d,
-            CAST(SUM(CASE WHEN t.transaction_status = 'SUCCESS' AND t.direction = 'IN'  THEN t.amount END) AS DECIMAL(20,2)) AS txn_in_amt_30d,
-            CAST(SUM(CASE WHEN t.transaction_status = 'SUCCESS' AND t.direction = 'OUT' THEN t.amount END) AS DECIMAL(20,2)) AS txn_out_amt_30d,
-            MAX(t.cob_dt)                                                                                       AS last_txn_dt
-        FROM silver.base.fact_transaction t
-        INNER JOIN silver.base.dim_party dp
-          ON dp.party_sk = t.party_sk
-        WHERE t.cob_dt BETWEEN date_sub(DATE '{cob_dt}', 29) AND DATE '{cob_dt}'
-        GROUP BY dp.customer_id
+            customer_id,
+            CAST(SUM(txn_cnt) AS BIGINT)                        AS txn_cnt_30d,
+            CAST(NULLIF(SUM(in_amount), 0) AS DECIMAL(20,2))    AS txn_in_amt_30d,
+            CAST(NULLIF(SUM(out_amount), 0) AS DECIMAL(20,2))   AS txn_out_amt_30d,
+            MAX(cob_dt)                                         AS last_txn_dt
+        FROM gold.common.agg_party_cashflow_daily
+        WHERE cob_dt BETWEEN date_sub(DATE '{cob_dt}', 29) AND DATE '{cob_dt}'
+        GROUP BY customer_id
     )
     SELECT
         DATE '{cob_dt}'                   AS cob_dt,

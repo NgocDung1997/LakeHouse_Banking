@@ -16,136 +16,69 @@ Placeholders supported in SQL (never str.format; checked before replacement; {pi
     {month_start}     first day of the month of cob_dt
     {month_end}       last day of the month of cob_dt
     {prev_month_end}  last day of the previous month (month_start - 1 day)
+    {lookup.<name>}   value of source.lookups.<name>, computed ONCE per date before the SQL runs, as a literal:
+                      DATE 'yyyy-mm-dd' / number / CAST(NULL AS DATE) when the lookup returns no value
+
+source.lookups (optional) = <name>: <SQL returning one row, one column>, e.g.
+    lookups:
+      loan_as_of_dt: SELECT MAX(cob_dt) FROM silver.base.fact_loan_balance WHERE cob_dt <= DATE '{cob_dt}'
+    ... WHERE b.cob_dt = {lookup.loan_as_of_dt}
+Why (tuning SQL-3, docs/known_issues.md TU-011): `JOIN (SELECT MAX(cob_dt) ...) ON b.cob_dt = d.x` is a join on a
+value Spark only knows at run time, so it scans EVERY partition of the fact; a literal lets Iceberg prune to one
+partition (6M rows / 60 dates: 1.28 s -> 0.22 s).
 
 Run (inside spark-client-dungafk):
     spark-submit /home/spark/jobs/gold/run_gold.py --job gold__credit__credit_ews_snapshot [--cob-dt YYYY-MM-DD | --from-dt D1 --to-dt D2]
     spark-submit /home/spark/jobs/gold/run_gold.py --config /home/spark/jobs/gold/credit/gold__credit__credit_ews_snapshot.yaml ...
 """
-import argparse
 import calendar
-import glob
 import os
 import re
 import sys
-from datetime import date, timedelta
-from typing import Any, Dict, List, Tuple
-
-import yaml
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from typing import Any, Dict, Optional, Tuple
 
 GOLD_DIR = os.path.dirname(os.path.abspath(__file__))   # jobs/gold
 JOBS_DIR = os.path.dirname(GOLD_DIR)                    # jobs
 sys.path.insert(0, JOBS_DIR)
 from common.dates import cob_dates, run_stamp  # noqa: E402
 from common.load_patterns import last_commit_summary, overwrite_where, source_dates  # noqa: E402
-from common.parsers import add_date_options, check_date_options  # noqa: E402
+from common.yaml_job import (  # noqa: E402
+    PLACEHOLDER_RE, build_views, has_rows, load_job, ordered_steps, parse_args, validate_common,
+)
 
 ALLOWED_PERIODS = ("daily", "monthly")
 ALLOWED_PLACEHOLDERS = ("cob_dt", "next_dt", "month_start", "month_end", "prev_month_end")
-# {name}, {dotted.name} or {pii.function(column)} — braces with anything else (e.g. {10}, {3,5}) are plain SQL
-_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][\w.]*(?:\(\w+\))?)\}")
+LOOKUP_PREFIX = "lookup."
 _BRONZE_REF_RE = re.compile(r"\bbronze\.", re.IGNORECASE)
-_STEP_KEY_RE = re.compile(r"^step(\d+)$")
-
-
-# ============================================================================ CLI & config loading
-def parse_args() -> argparse.Namespace:
-    """Parse command-line options: --job or --config (mutually exclusive, required) + standard date options."""
-    parser = argparse.ArgumentParser(description="Run a YAML-defined gold job (Spark SQL → Iceberg)")
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--job", help="job_code of the YAML file under jobs/gold/, e.g. gold__credit__credit_ews_snapshot")
-    group.add_argument("--config", help="explicit path to a gold job YAML file")
-    add_date_options(parser, allow_range=True)
-    args = parser.parse_args()
-    check_date_options(parser, args)
-    return args
-
-
-def find_job_config(job_code: str) -> str:
-    """Locate jobs/gold/**/<job_code>.yaml. Raises ValueError if missing or ambiguous."""
-    pattern = os.path.join(GOLD_DIR, "**", f"{job_code}.yaml")
-    matches = sorted(glob.glob(pattern, recursive=True))
-    if not matches:
-        raise ValueError(f"job config not found for --job {job_code!r} under {GOLD_DIR}")
-    if len(matches) > 1:
-        raise ValueError(f"multiple job configs match --job {job_code!r}: {matches}")
-    return matches[0]
-
-
-def load_job(args: argparse.Namespace) -> Tuple[Dict[str, Any], str]:
-    """Load the YAML file selected by --job or --config and return (config_dict, path)."""
-    path = args.config if args.config else find_job_config(args.job)
-    if not os.path.isfile(path):
-        raise ValueError(f"config file does not exist: {path}")
-    with open(path, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    if not isinstance(cfg, dict):
-        raise ValueError(f"YAML root must be a mapping: {path}")
-    return cfg, path
 
 
 # ============================================================================ validation (runs before Spark starts)
-def _ordered_steps(pipeline: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
-    """Return pipeline steps sorted by their numeric suffix (step1, step2, ..., step10)."""
-    indexed: List[Tuple[int, str, Dict[str, Any]]] = []
-    for key, step in pipeline.items():
-        match = _STEP_KEY_RE.match(str(key))
-        if not match:
-            raise ValueError(f"source.pipeline key {key!r} must be named step1, step2, ...")
-        indexed.append((int(match.group(1)), str(key), step))
-    indexed.sort(key=lambda item: item[0])
-    return [(key, step) for _, key, step in indexed]
-
-
 def _check_sql_rules(sql: str, where: str) -> None:
     """Enforce layer rule G2 (no bronze references) and allowed placeholders on a SQL snippet."""
     if _BRONZE_REF_RE.search(sql):
         raise ValueError(f"gold must not read bronze (found 'bronze.' in {where})")
-    for match in _PLACEHOLDER_RE.finditer(sql):
+    for match in PLACEHOLDER_RE.finditer(sql):
         name = match.group(1)
         if name.startswith("pii."):
             raise ValueError(f"PII placeholder {match.group(0)!r} is not allowed in gold ({where})")
+        if name.startswith(LOOKUP_PREFIX):
+            continue   # checked against source.lookups in validate()
         if name not in ALLOWED_PLACEHOLDERS:
             raise ValueError(f"unknown placeholder {match.group(0)!r} in {where}; "
-                             f"allowed: {list(ALLOWED_PLACEHOLDERS)}")
+                             f"allowed: {list(ALLOWED_PLACEHOLDERS)} + {{lookup.<name>}}")
 
 
 def validate(cfg: Dict[str, Any], path: str) -> None:
-    """Validate the YAML specification before starting Spark. Raises ValueError with a clear message on any issue."""
-    # 1. Top-level sections
-    required_top = {"job_description", "source", "target"}
-    missing_top = sorted(required_top - set(cfg.keys()))
-    extra_top = sorted(set(cfg.keys()) - required_top)
-    if missing_top:
-        raise ValueError(f"missing top-level section(s): {missing_top}")
-    if extra_top:
-        raise ValueError(f"unknown top-level section(s): {extra_top}")
-
-    # 2. job_description
-    desc = cfg["job_description"]
-    if not isinstance(desc, dict):
-        raise ValueError("job_description must be a mapping")
-    for field in ("job_code", "job_name", "job_parents", "job_param"):
-        if field not in desc:
-            raise ValueError(f"job_description missing required field {field!r}")
-    file_stem = os.path.splitext(os.path.basename(path))[0]
-    if desc["job_code"] != file_stem:
-        raise ValueError(f"job_description.job_code ({desc['job_code']!r}) must match file name ({file_stem!r})")
-    if not isinstance(desc["job_parents"], list):
-        raise ValueError("job_description.job_parents must be a list")
-    if desc["job_param"] != ["cob_dt"]:
-        raise ValueError(f"job_description.job_param must be ['cob_dt'], got {desc['job_param']!r}")
-
-    # 3. source
-    src = cfg["source"]
-    if not isinstance(src, dict):
-        raise ValueError("source must be a mapping")
-    extra_src = sorted(set(src.keys()) - {"type", "main_table", "period", "pipeline", "sql"})
-    if extra_src:
-        raise ValueError(f"unknown key(s) in source: {extra_src}")
-    if src.get("type") != "spark":
-        raise ValueError(f"source.type must be 'spark', got {src.get('type')!r}")
-    main_table = src.get("main_table")
-    if not isinstance(main_table, str) or len(main_table.split(".")) != 3:
+    """Shared checks (common/yaml_job.py) + the gold rules: main_table in silver / gold, period daily / monthly,
+    target in gold, write_mode overwrite_partitions, partition_by matching the period. Raises ValueError."""
+    validate_common(cfg, path, source_keys=("type", "main_table", "period", "lookups", "pipeline", "sql"),
+                    check_sql=_check_sql_rules)
+    src, tgt = cfg["source"], cfg["target"]
+    _validate_lookups(src)
+    main_table = src["main_table"]
+    if len(main_table.split(".")) != 3:
         raise ValueError(f"source.main_table must be '<catalog>.<namespace>.<table>', got {main_table!r}")
     if not (main_table.startswith("silver.") or main_table.startswith("gold.")):
         raise ValueError(f"gold must not read bronze: source.main_table must start with 'silver.' or 'gold.' "
@@ -153,49 +86,37 @@ def validate(cfg: Dict[str, Any], path: str) -> None:
     period = src.get("period")
     if period not in ALLOWED_PERIODS:
         raise ValueError(f"source.period must be one of {list(ALLOWED_PERIODS)}, got {period!r}")
-    if not isinstance(src.get("sql"), str) or not src["sql"].strip():
-        raise ValueError("source.sql is required")
 
-    if "pipeline" in src and src["pipeline"] is not None:
-        if not isinstance(src["pipeline"], dict):
-            raise ValueError("source.pipeline must be a mapping of step1, step2, ...")
-        seen_names = set()
-        for key, step in _ordered_steps(src["pipeline"]):
-            if not isinstance(step, dict):
-                raise ValueError(f"source.pipeline.{key} must be a mapping")
-            extra_step = sorted(set(step.keys()) - {"type", "name", "sql"})
-            if extra_step:
-                raise ValueError(f"unknown key(s) in source.pipeline.{key}: {extra_step}")
-            if step.get("type") != "tempview":
-                raise ValueError(f"source.pipeline.{key}.type must be 'tempview', got {step.get('type')!r}")
-            name = step.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError(f"source.pipeline.{key}.name is required")
-            if name in seen_names:
-                raise ValueError(f"duplicate temp view name {name!r} in source.pipeline")
-            seen_names.add(name)
-            if not isinstance(step.get("sql"), str) or not step["sql"].strip():
-                raise ValueError(f"source.pipeline.{key}.sql is required")
-            _check_sql_rules(step["sql"], f"source.pipeline.{key}.sql")
-    _check_sql_rules(src["sql"], "source.sql")
-
-    # 4. target
-    tgt = cfg["target"]
-    if not isinstance(tgt, dict):
-        raise ValueError("target must be a mapping")
     extra_tgt = sorted(set(tgt.keys()) - {"type", "target_table", "write_mode", "partition_by"})
     if extra_tgt:
         raise ValueError(f"unknown key(s) in target: {extra_tgt}")
-    if tgt.get("type") != "iceberg":
-        raise ValueError(f"target.type must be 'iceberg', got {tgt.get('type')!r}")
-    target_table = tgt.get("target_table")
-    if not isinstance(target_table, str) or len(target_table.split(".")) != 3 or not target_table.startswith("gold."):
-        raise ValueError(f"target.target_table must be 'gold.<namespace>.<table>', got {target_table!r}")
+    if not tgt["target_table"].startswith("gold."):
+        raise ValueError(f"target.target_table must be 'gold.<namespace>.<table>', got {tgt['target_table']!r}")
     if tgt.get("write_mode") != "overwrite_partitions":
         raise ValueError(f"target.write_mode must be 'overwrite_partitions' in gold phase 1, got {tgt.get('write_mode')!r}")
     expected_part = ["cob_dt"] if period == "daily" else ["snapshot_month"]
     if tgt.get("partition_by") != expected_part:
         raise ValueError(f"target.partition_by must be {expected_part} for period {period!r}, got {tgt.get('partition_by')!r}")
+
+
+def _validate_lookups(src: Dict[str, Any]) -> None:
+    """source.lookups = {name: SQL}; every {lookup.<name>} used in pipeline / sql must be declared there, and a
+    lookup SQL may use the date placeholders but not another lookup."""
+    lookups = src.get("lookups") or {}
+    if not isinstance(lookups, dict):
+        raise ValueError("source.lookups must be a mapping <name>: <SQL>")
+    for name, sql in lookups.items():
+        if not re.fullmatch(r"[A-Za-z_]\w*", str(name)) or not isinstance(sql, str) or not sql.strip():
+            raise ValueError(f"source.lookups.{name}: name must be an identifier and the value a SQL string")
+        _check_sql_rules(sql, f"source.lookups.{name}")
+        if LOOKUP_PREFIX in "".join(m.group(1) for m in PLACEHOLDER_RE.finditer(sql)):
+            raise ValueError(f"source.lookups.{name} must not use another {{lookup.*}}")
+    sqls = [src.get("sql") or ""] + [s.get("sql") or "" for _, s in ordered_steps(src.get("pipeline"))]
+    for sql in sqls:
+        for m in PLACEHOLDER_RE.finditer(sql):
+            name = m.group(1)
+            if name.startswith(LOOKUP_PREFIX) and name[len(LOOKUP_PREFIX):] not in lookups:
+                raise ValueError(f"{m.group(0)} is used but source.lookups has no {name[len(LOOKUP_PREFIX):]!r}")
 
 
 # ============================================================================ SQL placeholder rendering
@@ -207,26 +128,56 @@ def month_bounds(d: date) -> Tuple[date, date, date]:
     return m_start, m_end, prev_m_end
 
 
-def render(sql: str, cob_dt: date) -> str:
-    """Replace {cob_dt}, {next_dt}, {month_start}, {month_end}, {prev_month_end} via str.replace."""
+def render(sql: str, cob_dt: date, lookup_values: Optional[Dict[str, str]] = None) -> str:
+    """Replace {cob_dt}, {next_dt}, {month_start}, {month_end}, {prev_month_end} and {lookup.<name>} (literals
+    from lookup_literals()) via str.replace."""
     _check_sql_rules(sql, "SQL")
     next_dt = cob_dt + timedelta(days=1)
     m_start, m_end, prev_m_end = month_bounds(cob_dt)
-    return (
+    rendered = (
         sql.replace("{cob_dt}", cob_dt.isoformat())
            .replace("{next_dt}", next_dt.isoformat())
            .replace("{month_start}", m_start.isoformat())
            .replace("{month_end}", m_end.isoformat())
            .replace("{prev_month_end}", prev_m_end.isoformat())
     )
+    for name, literal in (lookup_values or {}).items():
+        rendered = rendered.replace("{" + LOOKUP_PREFIX + name + "}", literal)
+    return rendered
+
+
+def _literal(value: Any) -> str:
+    """SQL literal of a lookup result: DATE '...' / number / CAST(NULL AS DATE)."""
+    if value is None:
+        return "CAST(NULL AS DATE)"
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return f"DATE '{value.isoformat()}'"
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return str(value)
+    raise ValueError(f"lookup value {value!r} ({type(value).__name__}) is not supported: only DATE or a number")
+
+
+def lookup_literals(spark, src: Dict[str, Any], cob_dt: date) -> Dict[str, str]:
+    """Run every source.lookups SQL for cob_dt (one small query each) and return {name: SQL literal}."""
+    values = {}
+    for name, sql in (src.get("lookups") or {}).items():
+        row = spark.sql(render(sql, cob_dt)).first()
+        values[name] = _literal(row[0] if row is not None else None)
+    return values
+
+
+def build_date(spark, steps, src: Dict[str, Any], view: str, cob_dt: date) -> None:
+    """Lookups first, then the pipeline steps and the final SQL (common.yaml_job.build_views) for one date."""
+    values = lookup_literals(spark, src, cob_dt)
+    build_views(spark, steps, src["sql"], view, lambda s, d: render(s, d, values), cob_dt)
 
 
 # ============================================================================ main
 def main() -> int:
     # 1–2. Parse CLI and validate YAML BEFORE starting Spark
-    args = parse_args()
+    args = parse_args("gold", "gold__credit__credit_ews_snapshot")
     try:
-        cfg, path = load_job(args)
+        cfg, path = load_job(args, GOLD_DIR)
         validate(cfg, path)
     except Exception as exc:
         print(f"✘ {exc}")
@@ -241,7 +192,7 @@ def main() -> int:
     write_mode = tgt["write_mode"]
     table_name = target_table.rsplit(".", 1)[-1]
     view = f"src_{table_name}"
-    steps = _ordered_steps(src["pipeline"]) if src.get("pipeline") else []
+    steps = ordered_steps(src.get("pipeline"))
 
     # 3–4. Start Spark and build batch_id (one per run)
     from pyspark.sql import SparkSession
@@ -256,12 +207,10 @@ def main() -> int:
         if period == "daily":
             dates = cli_dates if cli_dates else source_dates(spark, main_table)
             for cob_dt in dates:
-                if spark.sql(f"SELECT 1 FROM {main_table} WHERE cob_dt = DATE '{cob_dt}' LIMIT 1").first() is None:
+                if not has_rows(spark, main_table, f"cob_dt = DATE '{cob_dt}'"):
                     print(f"  – [{cob_dt}] no rows in {main_table}, skipped")
                     continue
-                for _, step in steps:
-                    spark.sql(render(step["sql"], cob_dt)).createOrReplaceTempView(step["name"])
-                spark.sql(render(src["sql"], cob_dt)).createOrReplaceTempView(view)
+                build_date(spark, steps, src, view, cob_dt)
                 overwrite_where(spark, view, target_table, f"cob_dt = DATE '{cob_dt}'", batch_id,
                                 partition_by=["cob_dt"])
                 print(f"  ✔ [{cob_dt}] {last_commit_summary(spark, target_table)}")
@@ -279,9 +228,7 @@ def main() -> int:
                 if as_of_dt is None:
                     print(f"  – [{m_start}] no rows in {main_table} for {m_start}..{m_end}, skipped")
                     continue
-                for _, step in steps:
-                    spark.sql(render(step["sql"], as_of_dt)).createOrReplaceTempView(step["name"])
-                spark.sql(render(src["sql"], as_of_dt)).createOrReplaceTempView(view)
+                build_date(spark, steps, src, view, as_of_dt)
                 overwrite_where(spark, view, target_table, f"snapshot_month = DATE '{m_start}'", batch_id,
                                 partition_by=["snapshot_month"])
                 print(f"  ✔ [{m_start} as-of {as_of_dt}] {last_commit_summary(spark, target_table)}")

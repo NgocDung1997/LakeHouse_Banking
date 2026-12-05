@@ -1,26 +1,52 @@
 # CLAUDE.md — LakeHouse_Banking
 
 Read this first in every new session. It holds the working rules and where the project stands.
-Details live in [README.md](README.md) (architecture), [how_to_run.md](how_to_run.md) (commands) and
-[data_dictionary.md](data_dictionary.md) (tables, columns, layers, data quirks) — read them when needed instead of re-deriving.
+**This is the project rule file for every AI** (Claude, Gemini, Codex...). Workspace-wide rules (language, ideas first,
+drive C, `_tmp`, credentials Excel, secrets, document folders outside the repo) are in
+**[../AGENTS.md](../AGENTS.md)** — read it first; on "Đọc lại tài liệu và nắm được rule mới" follow its §0.
+`AGENTS.md` / `GEMINI.md` in this repo are pointer files only.
 
-**Known issues rule:** `known_issues/README.md` (folder next to README.md) is the reader-facing log of errors and data
-problems already met. Whenever a new error or data problem is solved (or worked around), add a `KI-xxx` (technical) or
-`DI-xxx` (data, incl. the partial-reload command used) entry + an Index line in the same turn. Look there first when
-something breaks. It is documentation only — no script reads it. **Never add** (user rule): git / Git Bash issues, port-already-in-use clashes, files open / locked by another
-program (e.g. the credentials Excel) — the user handles those by hand;
-keep each entry in the short "You see / Why / Fix" format for beginners. Entries are grouped by **category**
-(Setup & configuration, Coding, SQL & tables, Resources, Data issues): put a new entry in its category (Quick-list
-table + section); add a category only if none fits.
+**Standard repo layout, one role per document** (user decision 2026-11-28, ADR-017 — same layout in all three
+sub-projects, see ../AGENTS.md §5). Root holds only `README.md` + `CLAUDE.md` (+ AI pointer files `AGENTS.md` /
+`GEMINI.md`); every other document is one of the fixed files in `docs/` (or a step-by-step guide in `docs/guides/`).
+Never copy content from one document to another; link instead. Do not create other `.md` files (no `how_to_run.md`,
+per-folder READMEs): add a section to the right file. Hand-offs between AI assistants go to `tasks/` (§1 "Tasks").
 
-**Tuning rule:** `tuning/README.md` (folder next to README.md) records performance work. Whenever a job is optimized
-(or a big-data case needs it), measure **before and after the same way** (same data, dates, resources; re-run dates already
-loaded — jobs have no test mode, 2–3 runs) and add a `TU-xxx` entry with "Before → After" times and the data volume.
-Never claim a gain that was not measured. Untested ideas go to "Ideas for later" without timings. Baseline 2026-11-25:
-~10–11 s per bronze job, of which ~6.5 s is fixed spark-submit start-up.
+| File | Holds (and only this) |
+|---|---|
+| [README.md](README.md) | Architecture, services / ports, project structure, **every command** (stack, jobs per layer, verification queries), roadmap. No row counts |
+| [docs/data_dictionary.md](docs/data_dictionary.md) | Tables, columns, allowed values, layer design, rule tables, quirks; **§1.3 = the only live row-count table** |
+| [docs/known_issues.md](docs/known_issues.md) | Part A: errors + fix (`KI-xxx`), data issues (`DI-xxx`), quick fixes. Part B: measured performance work (`TU-xxx`) |
+| [docs/changelog.md](docs/changelog.md) | **The one change log** of the repo (data, code, infrastructure, docs), newest row at the bottom |
+| [tasks/](tasks/README.md) | Task hand-offs between AI assistants (not documentation) |
+| CLAUDE.md (this file) | Working rules for AI + a SHORT status (no counts, no history) |
 
-**Data dictionary rule:** whenever data changes (table/column added or changed, allowed values, seed logic in `init-data/`,
-new silver/gold model, partitioning, load strategy), update `data_dictionary.md` in the same turn and append a row to its Change log.
+Outside the repo: the credentials Excel `E:\Study\LakeHouseProject\_private\LakeHouse_Banking_Credentials.xlsx`
+(mandatory, ../AGENTS.md §2) and `E:\Study\LakeHouseProject\02_final\reports\LakeHouse_Banking_Overview.docx`
+(Vietnamese overview, rebuilt **only when the user asks**). Read the repo docs when needed instead of re-deriving.
+
+**Known issues rule:** `docs/known_issues.md` Part A is the reader-facing log of errors and data problems already met.
+Whenever a new error or data problem is solved (or worked around), add a `KI-xxx` (technical) or `DI-xxx` (data, incl.
+the partial-reload command used) entry and its quick-list line in the same turn. Look there first when something
+breaks. It is documentation only: no script reads it. **Never add** (user rule): git / Git Bash issues,
+port-already-in-use clashes, files open / locked by another program (e.g. the credentials Excel); the user handles
+those by hand. Keep each entry in the short "You see / Why / Fix" format for beginners, in its **category** (Setup &
+configuration, Coding, SQL & tables, Resources, Validate, Data issues); add a category only if none fits.
+
+**Tuning rule:** `docs/known_issues.md` Part B records performance work. Whenever a job is optimized (or a big-data case
+needs it), measure **before and after the same way** (same data, dates, resources; re-run dates already loaded: jobs
+have no test mode; 2–3 runs) and add a `TU-xxx` entry with "Before → After" times and the data volume. Never claim a
+gain that was not measured. Untested ideas go to "Ideas for later" without timings. Baseline 2026-11-25: ~10–11 s per
+bronze job, of which ~6.5 s is fixed spark-submit start-up.
+
+**Data dictionary + change log rule:** whenever data changes (table/column added or changed, allowed values, seed logic
+in `init-data/`, new silver/gold model, partitioning, load strategy), update `docs/data_dictionary.md` in the same turn (and
+§1.3 row counts if a load changed them). Every change of data, code, infrastructure or docs gets one row in the change
+log (`docs/changelog.md`) in the same turn (what + how verified).
+
+**Tasks rule:** a task written by one AI for another (e.g. Claude plans step by step, Gemini implements) is a file in
+`tasks/`, following the workflow and template in [tasks/README.md](tasks/README.md). An AI that implements a task
+updates its status there; it never rewrites the plan part without asking the user.
 
 **End-of-day documentation update rule** (for Claude AND any other AI working on this repo): see section 4 — when the
 user says "update tài liệu" / "cập nhật tài liệu" / "update docs", follow the checklist there exactly.
@@ -40,33 +66,21 @@ user says "update tài liệu" / "cập nhật tài liệu" / "update docs", fol
   until the user explicitly approves ("chốt", "duyệt", "làm đi"). Then implement exactly what was approved.
 - Direct instructions in the same message ("sửa ...", "tách ...") are done right away; only the idea part waits.
 
-### Drive C is off-limits
-- **Do not create, edit or store anything on drive C** (no scratchpad files, no memory files, no temp files).
-- Temporary / helper files go to `E:\Study\LakeHouseProject\_tmp\` (outside the repo); delete them when the task is done.
-- Persistent notes and rules live in this file (CLAUDE.md), not in Claude's memory folder on C.
-- Task documents for another AI (e.g. `task_for_gemini.md`) are saved in **`E:\Study\LakeHouseProject\task\`**
-  (next to the repo), never in `E:\Study\LakeHouse Cole\` (that folder belongs to another project).
-- Exceptions outside my control: Docker Desktop data (images, volumes) lives on C; the global git config
-  (`C:\Users\dungn\.gitconfig`) was set at the user's request.
-
-### Credentials Excel — mandatory
-- File: `E:\Study\LakeHouseProject\LakeHouse_Banking_Credentials.xlsx` (OUTSIDE the repo on purpose — never move it in).
-- Whenever a system or login account is added / removed / modified / deleted (service, container, image, port in
-  `docker-compose.yml`; user, password, database, bucket in `.env`), in the same turn:
-  1. update sheet **Accounts** (current logins) and/or **Services** (current containers),
-  2. append a row to **Change Log** (Date, Change type, System, Item, Old value, New value, Notes),
-  3. tell the user the Excel file was updated.
-- Edit with openpyxl and keep the existing style (Arial 10, dark-blue header, yellow fill on secret cells).
-  Exception to the English rule: the Accounts column "Hướng dẫn kết nối / Auth notes" is Vietnamese and beginner-friendly
-  (how to connect step by step, common errors → fix, how to change the password; passwords only as "xem cột Password").
-  Read passwords from `.env`; never print them in chat and never write them into Change Log ("(see Accounts)").
-- If the user edited `.env` / `docker-compose.yml` by hand, re-sync the Excel file when asked.
+### Drive C, temporary files, AI task documents, credentials Excel
+- Workspace rules in **[../AGENTS.md](../AGENTS.md) §2–§3** (single source; do not copy them here): no files on drive C,
+  temp files in `E:\Study\LakeHouseProject\_tmp\`, task documents for another AI in this repo's `tasks/`, credentials Excel
+  `E:\Study\LakeHouseProject\_private\LakeHouse_Banking_Credentials.xlsx` updated in the same turn as any service /
+  port / user / password / database / bucket / key change.
+- Project-specific: if the user edited `.env` / `docker-compose.yml` by hand, re-sync the Excel file when asked.
 
 ### Naming & layout of jobs
 - Job files are named **`<layer>__<domain>__<table>.<ext>`** (double underscore) for both layers:
   - Bronze: `jobs/bronze/<domain>/bronze__<domain>__<table>.py` (e.g. `bronze__crm__customer.py`, `bronze__t24__account.py`); generators write there directly with the same names.
   - Silver: `jobs/silver/<namespace>/silver__<namespace>__<table>.yaml` (e.g. `silver__base__dim_party.yaml`, `silver__pii__dim_contact.yaml`), where `job_code` in YAML = file name without `.yaml`. Exceptions: `silver__base__dim_date.py`, `silver__base__dim_dpd_classification.py`.
   - Gold: `jobs/gold/<namespace>/gold__<namespace>__<table>.yaml` (namespaces `common`, `c360`, `credit`), run by `jobs/gold/run_gold.py`. Exception: `gold__credit__dim_ews_rule.py` (CSV rule loader).
+- `jobs/tuning/` = tuning lab (user request 2026-12-05, ADR-019): fake data generators + one benchmark per case +
+  `iceberg_maintenance.py` + `cleanup_perf.py`. Fake data ONLY in the perf area (Postgres schema `perf`, Iceberg
+  `*.perf`, SFTP `/home/dungnn/perf`); results go to docs/known_issues.md Part B (TU-xxx), no separate `.md`.
 - `jobs/auto/` (next to `jobs/bronze/`) holds the CSV-driven tooling: `param/` (approach B), `generate/` with one
   sub-folder per generator — `generate_bronze_job/` (bronze job files) and `generate_sql/` (reserved, empty).
 
@@ -143,57 +157,54 @@ user says "update tài liệu" / "cập nhật tài liệu" / "update docs", fol
 
 ## 3. Current status (update this section at the end of each work session)
 
-**Last updated:** 2026-11-27 (Gold layer phase 1 built: catalog `gold` :8183, `run_gold.py`, EWS rules CSV + 8 tables in `gold.common`/`c360`/`credit`; SFTP `card` & `ref` → 5 Bronze tables; uncommitted)
+**Last updated:** 2026-12-05 (tuning lab `jobs/tuning/`, TU-003..TU-008: parallel JDBC read, big SFTP CSV via MinIO, SCD merge-on-read, c360 from cashflow, Iceberg maintenance job, `txn_ts` index; SQL cases TU-009..TU-016: gold `lookups`, dims cut to the load date, SCD write order, metadata `MAX(sk)`; nested-join cases TU-017..TU-022 measured, rules only; uncommitted)
 
 ### 3.1 Where things stand
 - Stack (Phase 1) running: MinIO, Postgres 15, MySQL 8.4.13 (`mysql-dungafk` :3306), Spark 3.5.0 (master / worker / client), Jupyter, Trino 481, one
   Iceberg REST catalog per layer (`bronze` :8181, `silver` :8182, `gold` :8183). Data quality, CDC: not started. Airflow (`Airflow_Banking`): running.
-- Source: Postgres schemas `crm` / `t24` / `payment` (20 / 200 / 10,000 / 7 / 10 rows), seeded 2026-11-21; MySQL `los_db` (static seeds: `loan_product` 6, `loan_application` 60, `loan_contract` 30, `repayment` 110); SFTP `192.168.196.185` (`/home/dungnn/card`, `/home/dungnn/ref`, SSH key auth).
-- Bronze (live, 14 tables): `crm.customer` 20 (cob_dt 11-23), `t24.account` 400 (11-20 + 11-23), `t24.core_account` 7 (11-23),
-  `t24.transaction` 10,000 (11-16..20, 2,000/day), `payment.merchant_transaction` 10 (11-21),
-  `los.loan_product` 6 (11-23), `los.loan_application` 60 (snapshot, 11-23), `los.loan_contract` 30 (11-23), `los.repayment` 110 (by `payment_date`, 2/day on 11-16..23),
-  `card.card` 2,000 (snapshot, 11-23), `card.card_txn` 50,000 (11-23..27, 10,000/day),
-  `ref.branch` 51/51/51/52/53 (11-23..27), `ref.product` 6/6/7/7/7 (11-23..27), `ref.gl_mapping` 6/6/6/7/7 (11-23..27).
-- Silver (live): `dim_party` 20, `dim_account` 200, `dim_date` 7,670, `dim_dpd_classification` 8, `dim_loan_product` 6,
-  `dim_loan_contract` 30, `fact_account_balance` 400 (11-20 + 11-23), `fact_transaction` 10,000 (no sk = -1, no `_row_hash`),
-  `fact_merchant_transaction` 10 (no `_row_hash`), `fact_loan_balance` 30 (11-23), `fact_repayment` 110,
-  `fact_loan_application` 60 (SCD1), `pii.dim_party_identity` 20, `pii.dim_contact` 20.
-- Gold (live, 8 tables — decisions G1–G8): `credit.dim_ews_rule` 7, `credit.credit_portfolio_snapshot` 14 (30 contracts / `23,704,874,998.00`), `credit.credit_ews_snapshot` 30 (25 GREEN / 4 AMBER / 1 RED), `credit.rpt_debt_group_transition` 3 (month `2026-11-01`, all `NEW`), `credit.rpt_loan_origination_funnel` 60 (`Σ application_cnt = 60`), `c360.c360_customer_snapshot` 40 (2 dates × 20 customers), `common.agg_party_cashflow_daily` (`11-16..20`, 2,000 txns/day), `common.agg_transaction_daily` (`11-16..20`, 2,000 txns/day), `common.agg_merchant_revenue_daily` (`11-21`, 10 txns).
-- Git: branch `silver_layer`, last commit `af57413`. Uncommitted: 2026-11-26 refactor (domain `core_banking` → `t24`,
-  job naming `<layer>__<domain>__<table>`, silver YAML configs + generic runner `jobs/silver/run_silver.py`, `append`
-  in `load_patterns.py`, `fact_transaction` & `fact_merchant_transaction` moved to `overwrite_partitions` without
-  `_row_hash`, docs + `KI-037`; `render()` placeholder check fixed — runs on the YAML text before PII replacement,
-  only name-like `{...}` count). Verified: V1–V6, all 8 silver jobs (including `dim_party_identity`,
-  `fact_account_balance`, `fact_merchant_transaction`, `dim_date`), Trino schemas/counts, `py_compile`,
-  `validate_config.py`, invalid `write_mode` check. Wait for the user to commit; check `git status` (`.env` must not be staged) before committing.
-- Docs outside the repo (Vietnamese, refreshed only by the end-of-day update of section 4):
-  `E:\Study\LakeHouseProject\LakeHouse_Banking_Last_Update.docx` (ingest → silver summary),
-  `E:\Study\LakeHouseProject\LakeHouse_Silver_Data_Design.docx` (silver design).
+- Data: sources Postgres (`crm`, `t24`, `payment`), MySQL `los_db` (`los`), SFTP `192.168.196.185` (`card`, `ref`,
+  SSH key auth) → bronze 14 tables → silver 14 tables (`base`, `pii`) → gold 9 tables (`common`, `c360`, `credit`,
+  decisions G1–G8). Row counts per table: **docs/data_dictionary.md §1.3** (do not copy them here).
+- Another session (Crawler_Banking) works on a MinIO `landing` bucket + crawler user (`.env.example`,
+  `docker-compose.yml`, `conf/minio/`): leave those edits alone unless asked.
+- Git: branch `gold_layer`, last commit `03ac11b`. Uncommitted (2026-11-28): docs restructure (README with every
+  command; `docs/` = data_dictionary with §1.3 counts, known_issues with tuning, changelog; `tasks/`; pointer files
+  AGENTS.md / GEMINI.md; how_to_run.md, known_issues/, tuning/ and the two reference READMEs removed; validator
+  messages point to docs/known_issues.md), `jobs/common/yaml_job.py` + runner refactor, `load_patterns.py` MERGE
+  skip, `sftp.py` prefetch, KI-040, TU-001/002. Wait for the user to commit; check `git status` (`.env` must not be
+  staged) before committing.
+- 2026-12-05 uncommitted on top: `jobs/tuning/` (new, incl. `sql_tuning.py`), `run_gold.py` (`source.lookups`), 4 silver fact YAMLs + 3 gold YAMLs (TU-011 / TU-013), `jdbc.py` (PARALLEL_READS, SCD_TABLE_PROPERTIES), `sftp.py`
+  (big CSV path), `load_patterns.py` (SCD tables merge-on-read), c360 YAML, `conf/spark-defaults.conf` (`fs.s3.impl`),
+  `init-data/postgres/05_merchant_transaction.sql` (index), docs. Live changes: index on
+  `payment.merchant_transaction(txn_ts)`, 4 SCD tables altered to merge-on-read, 7 SCD tables `WRITE ORDERED BY` key.
+  Fake data still present (perf area).
+- Word overview outside the repo: `E:\Study\LakeHouseProject\02_final\reports\LakeHouse_Banking_Overview.docx` (on demand only).
 
-### 3.2 Code layout (jobs/)
-- `jobs/common/` — shared code (user request "functions used often go to common"):
-  `jdbc.py` class `Jdbc` = **ALL database access** (Postgres `read()` / psycopg2 `connect()`, `create_bronze_table()`,
-  `create_table()`, `apply_schema()`, table properties); `load_patterns.py` = how rows are written
-  (`overwrite_partition` for bronze — NOT an upsert: bronze has no keys and a snapshot must drop deleted rows —,
-  `overwrite_present_partitions` (bronze full load), `overwrite_where`, `append`, `merge_upsert` (kept, unused since
-  2026-11-26), `scd1`, `scd2`, `scd3`, `source_dates`, `scd2_latest_version`, `last_commit_summary`); `dates.py`
-  (`default_cob_dt`, `date_range`, `cob_dates`, `is_full_load`, `fill_window`, `run_stamp`); `parsers.py`
-  (`parse_job_args`, date options, `parse_where`); `pii.py` (encrypt / decrypt AES-256-GCM, `keyed_hash`, `mask_*`;
-  keys `PII_ENCRYPTION_KEY` / `PII_HASH_KEY` in `.env` + credentials Excel). Comments in these files are deliberately
-  detailed (user request).
-- Bronze: 5 jobs `jobs/bronze/<domain>/bronze__<domain>__<table>.py`, **generated** from `jobs/auto/generate/
-  generate_bronze_job/templates/*.tpl` + `jobs/auto/bronze_tables.csv` / `bronze_columns.csv` — never edit them, change
-  the CSV / template and run `generate_jobs.py` (it deletes marker files whose table left the CSV). Approach B
-  `auto/param/ingest_table.py --domain --table` (user's preference) writes the same tables; `auto/run_domain.py`
-  runs a domain table by table (one Spark app each, failures → `logs/bronze/errors.log`); `auto/validate/` checks the
-  CSVs (KI-018..032; a new check gets a new KI entry). These two tools keep their own `parse_args()`.
-- Silver: **YAML job configs + one generic runner** (user decision 2026-11-26, replaces old independent `.py` jobs):
-  7 YAML files `jobs/silver/{base,pii}/silver__<namespace>__<table>.yaml` run via `jobs/silver/run_silver.py --job <job_code>`
-  (or `--config <path>`). Each YAML declares `job_description` (`job_code`, `job_name`, `job_parents`, `job_param: [cob_dt]`),
-  `source` (`type: spark`, `main_table`, optional `pipeline` temp views `step1`/`step2`/..., final `sql` with `{cob_dt}`,
-  `{next_dt}`, `{pii.<fn>(<col>)}` placeholders — never printed after PII substitution), and `target` (`type: iceberg`,
-  `target_table`, `write_mode`: `overwrite_partitions` | `append` | `scd1` | `scd2` | `scd3` + mode options).
-  Exception: `jobs/silver/base/silver__base__dim_date.py` stays a standalone Python script (static calendar, no `cob_dt`).
+### 3.2 Code rules (the file list is in README §3, do not repeat it here)
+- `jobs/common/` holds the shared code (user request "functions used often go to common"); its comments are
+  deliberately detailed (user request). `jdbc.py` (`Jdbc`) is **the only place for database access**.
+  `load_patterns.py` decides how rows are written:
+  - `overwrite_partition` for bronze is NOT an upsert: bronze has no keys and a snapshot must drop deleted rows;
+  - the MERGE patterns (`scd1/2/3`, `merge_upsert`) skip the MERGE when 0 rows are new or changed (no empty Iceberg
+    commit, TU-001);
+  - `merge_upsert` is kept but unused since 2026-11-26;
+  - SCD tables are created `WRITE ORDERED BY` their keys; new surrogate keys start from the `files` metadata bound.
+- SQL style (measured, TU-011 / TU-013 / TU-016): never filter `cob_dt` through a function (use `=` or a range); in
+  gold use `source.lookups` + `{lookup.<name>}` instead of joining a `MAX(cob_dt)` CTE; in silver facts filter SCD2
+  dims to `DATE '{cob_dt}' BETWEEN valid_from AND valid_to` before the join. Joins (TU-018 … TU-020): no `OR` in a
+  join condition (split into `UNION ALL` of equi-joins), `NOT EXISTS` / anti join instead of `NOT IN`, `LAG()`
+  instead of a self-join to the previous date over a date range.
+- `yaml_job.py` is shared by `run_silver.py` and `run_gold.py`. Each runner keeps its own `render()`, write modes and
+  layer rules.
+- Bronze jobs are **generated** from `jobs/auto/bronze_tables.csv` + `bronze_columns.csv` and the templates. Never edit
+  them: change the CSV / template and run `generate_jobs.py`.
+  - Approach B `auto/param/ingest_table.py` is the user's preference.
+  - `auto/validate/` checks the CSVs; a new check gets a new KI entry.
+  - `run_domain.py` and `ingest_table.py` keep their own `parse_args()`.
+- Silver and gold jobs = one YAML per table, run by the generic runners. Exceptions are the rule / calendar loaders
+  (`silver__base__dim_date.py`, `silver__base__dim_dpd_classification.py`, `gold__credit__dim_ews_rule.py`).
+  - YAML `job_parents` is read by Airflow_Banking to order the DAGs: keep it correct.
+  - Gold reads silver / gold only (no `bronze.`, no `{pii.*}`).
 - Jobs put `jobs/` on `sys.path`; driver-only code (no Python UDFs). Run generators / run_domain with `python3`
   inside `spark-client-dungafk` (Python 3.8).
 
@@ -217,10 +228,19 @@ user says "update tài liệu" / "cập nhật tài liệu" / "update docs", fol
   on `cob_dt`. Group B only as simple `fact_merchant_transaction` (CDC later).
 - **No test mode** (`--test` removed): every job writes the real tables; verify by re-running dates already loaded
   (idempotent: silver re-run writes 0 rows) and comparing counts in Trino. Do not add it back.
-- **No data validation in the jobs** (no row counts, no duplicate-key checks) — DQ will be designed later; ask first.
+- **No data validation in the load jobs** (no row counts, no duplicate-key checks). Data quality is a **separate step**
+  (user decision 2026-12-05, ADR-020, not built yet): own metadata-driven framework — rules in a `dq:` section of the
+  silver / gold YAML and `dq_rules.csv` for bronze, one runner `run_dq.py`, severity `error` | `warn`; run audit from
+  the Iceberg snapshot summary (no extra `count()`); results in Postgres schema `dq` via `Jdbc`. Phase 1 = bronze +
+  silver, **warn only** (no blocking); phase 2 = Airflow `dq_check` blocks on `error`, freshness, volume, gold
+  reconciliation; phase 3 = Iceberg write-audit-publish. No Soda / Great Expectations.
 - When the user asks to save cost: change code, run ONE job to prove it, let the user run the rest.
 
 ### 3.4 Open items
+- Fake tuning data still on disk (~3 GB Postgres `perf`, Iceberg `*.perf`, 300 MB on SFTP): delete with
+  `jobs/tuning/cleanup_perf.py --yes` only with the user's OK.
+- `iceberg_maintenance.py` is not scheduled and was not run on real tables (expire_snapshots removes time travel):
+  needs the user's OK; Airflow does not pass `spark.cores.max=4` to heavy jobs yet (TU-003 needs it).
 - Worker has no memory limit (`.env`: `SPARK_WORKER_MEM=8g`, `SPARK_WORKER_CORES=10`; `.env.example` keeps 2g / 2 cores
   + `SPARK_WORKER_MEM_LIMIT=3g`).
 - Source events only exist for 2026-11-16..21, so a daily run for a later date loads no new events.
@@ -231,59 +251,54 @@ user says "update tài liệu" / "cập nhật tài liệu" / "update docs", fol
 
 User / machine context:
 - Host machine has **32 GB RAM** — budget new containers (Kafka, Debezium, Airflow...) against that.
-- Orchestrator will be **Airflow** (not started yet); each job = one task, dates passed as `--cob-dt {{ ds }}`.
+- Orchestrator = **Airflow** in the sibling repo `E:\Study\LakeHouseProject\Airflow_Banking` (bronze + silver DAGs,
+  flags in `etl_control`; each job = one task called with `docker exec spark-client-dungafk spark-submit`). Changing
+  a job path, a job name or `job_parents` here needs its generator re-run there.
 
-Next (roadmap): data-quality checks (bronze / silver) → gold marts (Customer 360 / transaction analytics) →
-Debezium CDC on `core_account` / `merchant_transaction` → orchestration.
+Next (roadmap): data-quality framework phase 1 (ADR-020: bronze + silver, warn only) → Debezium CDC on
+`core_account` / `merchant_transaction` → Airflow DAGs for gold.
 
 ---
 
 ## 4. End-of-day documentation update ("update tài liệu")
 
 Applies to Claude and to any other AI working on this repo. **Trigger:** the user says "update tài liệu",
-"cập nhật tài liệu", "update docs" (usually at the end of the day, after the requests are done). Nothing in this
-section runs automatically — but the same-turn rules at the top (known issues, data dictionary, tuning, credentials
-Excel) still apply during the day; at the end of the day you only check that they were followed.
+"cập nhật tài liệu", "update docs". The same-turn rules at the top (known issues, data dictionary + change log, tuning,
+credentials Excel) apply during the day; at the end of the day you check they were followed and fill the gaps.
 
 ### 4.1 Scope rules
-- Update **documentation only**. Do not change code, config, tables or the stack. If writing the docs reveals a bug
-  or an inconsistency in the code, report it to the user; do not fix it in this step.
-- Do **not** commit. Do not touch `task_for_gemini.md` (it is a task for another AI, not documentation).
-- Repo docs are in **English**; the two Word documents are in **Vietnamese**.
-- Never write passwords / keys into any document.
+- Documentation only: no code, config, table or stack change. A bug found while writing → report it, do not fix it here.
+- Do **not** commit. Do not touch task documents for other AIs (`tasks/`) except their status line.
+- Repo docs in **English**; the Word overview in **Vietnamese**. Never write passwords / keys into any document.
+- One role per file (table at the top): put each fact in its one home and link to it from elsewhere.
 
-### 4.2 Step 1 — collect what changed today
-1. `git status`, `git diff --stat`, `git log --oneline` since the last "Last updated" date of section 3.
-2. The user's requests of the day and the decisions they took (ask the user if a decision is unclear).
-3. If data or tables changed: current state from Trino (schemas, row counts per table / partition, technical
-   columns) — documents must show numbers that were **queried**, never guessed.
+### 4.2 Step 1 — collect what changed
+1. `git status`, `git diff --stat`, `git log --oneline` since "Last updated" in §3.
+2. The user's requests and decisions of the day (ask if a decision is unclear).
+3. If data changed: query Trino (row counts per table / partition) — never write a number that was not queried.
 
-### 4.3 Step 2 — update these files, in this order
+### 4.3 Step 2 — update, in this order
 
-| # | File | Update when | What to write |
+| # | File | When | What |
 |---|---|---|---|
-| 1 | `CLAUDE.md` §3 | **Always** | "Last updated" date + one-line summary; §3.1 live state (stack, row counts, git: last commit + list of uncommitted changes); §3.2 code layout if files / folders / modules changed; §3.3 every new user decision or rule of the day; §3.4 open items (add new, remove closed). §1 / §2 when a new working rule or gotcha was learned. Remove statements that are no longer true — no history log here. |
-| 2 | `data_dictionary.md` | Tables, columns, allowed values, seed data, partitioning, load strategy or layer design changed | Overview table, lineage diagram, the layer section (bronze §4 / silver §5 / gold), quirks; one Change-log row per change (date, what, how it was verified). Check that the same-turn rows exist. |
-| 3 | `README.md` | Architecture, services / ports, project tree, pipelines, naming, roadmap changed | Keep the project tree equal to the real `jobs/` tree; status line at the top; roadmap check-boxes. |
-| 4 | `how_to_run.md` | Commands, job names / paths, options, run order, verification queries changed | Every command must be runnable as written (real file names, real options, a real date). |
-| 5 | `known_issues/README.md` | An error / data problem was solved today | Check that each one has a `KI-xxx` / `DI-xxx` entry (Quick-list line + section, right category, "You see / Why / Fix") and that "next free ID" is correct. Never add git / Git Bash, port-clash or locked-file issues. |
-| 6 | `tuning/README.md` | A job was optimized AND measured before / after | `TU-xxx` entry with measured times and data volume. Unmeasured ideas only in "Ideas for later". |
-| 7 | `jobs/common/*.py` docstrings | Behaviour of a shared function changed | Only if the docstring no longer matches the code (this is the one code-file exception: comments only). |
-| 8 | `E:\Study\LakeHouseProject\LakeHouse_Banking_Credentials.xlsx` | Services, containers, images, ports, users, passwords, databases, buckets, keys changed | Check that sheets Accounts / Services and the Change Log were updated (rules of §1 "Credentials Excel"). If the file is open in Excel (PermissionError), ask the user to close it. |
-| 9 | `E:\Study\LakeHouseProject\LakeHouse_Banking_Last_Update.docx` | **Always** | Vietnamese summary for developers: status of every layer (queried numbers), services, rules of the day (dates, naming, write modes...), code layout (`jobs/common`), daily run commands, what was verified today, next steps. Rebuild with diagrams (python-docx + matplotlib, scripts in `E:\Study\LakeHouseProject\_tmp\`); check the rendering (export to PDF with Word, look at the pages). |
-| 10 | `E:\Study\LakeHouseProject\LakeHouse_Silver_Data_Design.docx` | Silver design changed (tables, columns, write modes, YAML / runner, PII, rules) | Vietnamese design document for developers, same build / check method as #9. |
+| 1 | `docs/changelog.md` | Always | One change-log row per change of the day (what + how verified); check the same-turn rows exist |
+| 2 | `docs/data_dictionary.md` | Data / layer design changed | Layer section (bronze §4 / silver §5 / gold §6), quirks §7, **§1.3 row counts** (queried) |
+| 3 | `README.md` | Architecture, services, tree, roadmap, commands, options, run order changed | README tree = real `jobs/` tree; every command runnable as written |
+| 4 | `docs/known_issues.md` | An error was solved / a job was optimized and measured | Part A `KI-xxx` / `DI-xxx` ("You see / Why / Fix", right category, next free ID); Part B `TU-xxx` with measured before → after. Never git / port-clash / locked-file issues |
+| 5 | `CLAUDE.md` §1–§3 | Always | "Last updated"; §3.1 short state + git (last commit, uncommitted list); §3.2 code layout; §3.3 new user rules; §3.4 open items. No counts, no history |
+| 6 | Credentials Excel | Services, ports, users, passwords, DBs, buckets, keys changed | Accounts / Services + Change Log (rules of §1); PermissionError → ask the user to close the file |
 
-Files not in this list are not part of the end-of-day update.
+The Word overview (`LakeHouse_Banking_Overview.docx`) is **not** part of the daily update — rebuild it only when the
+user asks (python-docx + matplotlib, scripts in `E:\Study\LakeHouseProject\_tmp\`, check the PDF rendering).
+`jobs/common/*.py` docstrings: fix only when they no longer match the code (comments only).
 
-### 4.4 Step 3 — consistency checks before reporting
-- `grep` all docs for names that no longer exist (old file names, removed options, renamed domains / namespaces,
-  deleted functions): only Change-log rows and explicit history notes may still contain them.
-- Every path, file name and command in the docs exists / works (`--help` of the jobs, no Spark run needed).
-- Numbers in the docs = numbers just queried in Trino.
-- "Next free ID" in known_issues, "Last updated" in CLAUDE.md and the Change-log dates are today's date.
-- Delete the temporary build files in `E:\Study\LakeHouseProject\_tmp\` by explicit file names.
+### 4.4 Step 3 — checks before reporting
+- `grep` the docs for names that no longer exist (old files, options, domains, functions); only change-log rows
+  (`docs/changelog.md`) may still contain them.
+- Every path and command in the docs exists / works (`--help`, no Spark run needed).
+- Numbers in data_dictionary §1.3 = numbers just queried; no other doc repeats them.
+- "Next free ID" in docs/known_issues.md, "Last updated" here and the new change-log rows carry today's date.
+- Delete the temporary files in `E:\Study\LakeHouseProject\_tmp\` by explicit names.
 
 ### 4.5 Step 4 — report to the user (Vietnamese)
-List every file updated with one line on what changed, the files checked but left unchanged (and why), the numbers
-that were verified, and anything that could not be done (e.g. Word file open, inconsistency found in code).
-
+Every file updated (one line each), files checked but unchanged (why), numbers verified, anything not done.

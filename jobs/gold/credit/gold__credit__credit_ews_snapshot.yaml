@@ -12,24 +12,22 @@ source:
   type: spark
   main_table: silver.base.fact_loan_balance
   period: daily
+  # one value per date, computed before the SQL and pasted as a literal ({lookup.<name>}): the fact is then
+  # pruned to one partition instead of joined on a run-time value (tuning SQL-3, TU-011)
+  lookups:
+    prev_cob_dt: SELECT MAX(cob_dt) FROM silver.base.fact_loan_balance WHERE cob_dt < DATE '{cob_dt}'
   pipeline:
     step1:
       type: tempview
       name: tmp_ews_metrics
       sql: |
-        WITH prev_dt AS (
-            SELECT MAX(cob_dt) AS prev_cob_dt
-            FROM silver.base.fact_loan_balance
-            WHERE cob_dt < DATE '{cob_dt}'
-        ),
-        prev_bal AS (
+        WITH prev_bal AS (
             SELECT
                 b.contract_id,
                 b.days_past_due,
                 b.debt_group
             FROM silver.base.fact_loan_balance b
-            INNER JOIN prev_dt d
-              ON b.cob_dt = d.prev_cob_dt
+            WHERE b.cob_dt = {lookup.prev_cob_dt}
         ),
         rep_agg AS (
             SELECT

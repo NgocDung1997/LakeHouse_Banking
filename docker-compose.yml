@@ -51,12 +51,19 @@ services:
     depends_on:
       minio-dungafk:
         condition: service_healthy
+    volumes:
+      - ./conf/minio/landing-rw.json:/tmp/landing-rw.json:ro
     entrypoint: >
       /bin/sh -c "
+        set -e;
         mc alias set local ${MINIO_ENDPOINT} $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD};
         mc mb --ignore-existing local/${MINIO_BUCKET};
         mc mb --ignore-existing local/${MINIO_LAB_BUCKET};
-        echo 'Buckets ready.';
+        mc mb --ignore-existing local/${MINIO_LANDING_BUCKET};
+        mc admin user add local $${MINIO_CRAWLER_USER} $${MINIO_CRAWLER_PASSWORD};
+        mc admin policy create local landing-rw /tmp/landing-rw.json || true;
+        mc admin policy attach local landing-rw --user $${MINIO_CRAWLER_USER} || true;
+        echo 'Buckets and crawler policy ready.';
       "
     restart: "no"
     env_file:

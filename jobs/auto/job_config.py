@@ -58,7 +58,7 @@ def load_jobs(tables_path: str = DEFAULT_TABLES, columns_path: str = DEFAULT_COL
         if issue.level != ERROR:
             print(issue)
     if errors:
-        raise ValueError("job configuration is invalid (details per ID: known_issues/README.md → Validate):\n  "
+        raise ValueError("job configuration is invalid (details per ID: docs/known_issues.md → Validate):\n  "
                          + "\n  ".join(errors))
     jobs = []
     for _, r in rows:

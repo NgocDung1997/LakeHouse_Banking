@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Edit(./.env)",
+      "Read(./**/.env)",
+      "Edit(./**/.env)",
+      "Read(./.env.local)",
+      "Edit(./.env.local)",
+      "Read(./**/.env.local)",
+      "Edit(./**/.env.local)",
+      "Read(./**/*.pem)",
+      "Edit(./**/*.pem)",
+      "Read(./**/*.key)",
+      "Edit(./**/*.key)",
+      "Read(./secrets/**)",
+      "Edit(./secrets/**)",
+      "Read(//e/Study/LakeHouseProject/_private/**)",
+      "Edit(//e/Study/LakeHouseProject/_private/**)"
+    ]
+  }
+}

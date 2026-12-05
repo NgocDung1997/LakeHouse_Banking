@@ -1,10 +1,12 @@
 # Data Dictionary — LakeHouse_Banking
 
 Describes every dataset the lakehouse uses: source tables in Postgres and MySQL, how they land in the bronze layer,
-known data quirks, and (later) silver / gold models. This is the single reference for "what does this column mean".
+known data quirks, and the silver / gold models. This is the single reference for "what does this column mean".
 
 - **Maintenance:** any change to the data (new table/column, changed allowed values, new seed logic, new layer)
-  is reflected here in the same change, and a line is added to the [Change log](#8-change-log).
+  is reflected here in the same change, and a line is added to the [change log](changelog.md) (the one
+  history log of the repository: data, code and infrastructure).
+- **Row counts live only here** ([section 1.3](#13-row-counts-queried-in-trino)); other documents link to it.
 - **Source of truth for schemas:** `init-data/postgres/*.sql`, `init-data/mysql/*.sql`, `init-data/sftp/` (sources) and `jobs/`
   (lakehouse layers).
   If this document and the code disagree, the code wins — fix the document.
@@ -17,9 +19,11 @@ known data quirks, and (later) silver / gold models. This is the single referenc
 |---|---|---|
 | Source | Postgres database `${POSTGRES_DB}` (container `postgres-dungafk`), one schema per business domain: `crm`, `t24`, `payment` | Done |
 | Source | MySQL 8.4 database `los_db` (container `mysql-dungafk`): domain `los`, loan origination system | Done (seeded 2026-11-27) |
-| Bronze | Iceberg `bronze.<domain>.<table>` (catalog `bronze`), one partition per business date `cob_dt` | Loaded (`crm`, `t24`, `payment`, `los` — all 9 tables loaded and verified 2026-11-27) |
+| Landing | MinIO bucket `landing` (`s3://landing/<domain>/<source>/cob_dt=<YYYY-MM-DD>/`), populated by `Crawler_Banking` via least-privilege user `crawler_landing` (`landing-rw`) | Active (`market/vcb_fx_rate` live 2026-11-28: `raw/*.xml`, `data.csv`, `_manifest.json`) |
+| Source | SFTP server (external host), folders `card` (CSV) and `ref` (Excel), SSH key auth | Done (sample files `2026-11-23`, daily files `11-23..27`) |
+| Bronze | Iceberg `bronze.<domain>.<table>` (catalog `bronze`), one partition per business date `cob_dt` | Loaded (`crm`, `t24`, `payment`, `los`, `card`, `ref` — 14 tables) |
 | Silver | Iceberg `silver.<namespace>.<table>` (catalog `silver`): namespace `base` (dims / facts) and `pii` (encrypted personal data) | Loaded (dims from snapshots 2026-11-20 / 23, transactions 2026-11-16..20, merchant 2026-11-21) |
-| Gold | Not designed yet (transaction analytics marts) | Planned |
+| Gold | Iceberg `gold.<namespace>.<table>` (catalog `gold`): namespaces `common`, `c360`, `credit` (section 6) | Loaded (phase 1, 9 tables, reconciled with silver) |
 
 **Source schemas (business domains).** Each Postgres schema is one domain, and the bronze layer keeps the same split
 (Iceberg catalog `bronze`, namespace `<domain>`: `bronze.<domain>.<table>`). The `public` schema is empty.
@@ -247,6 +251,52 @@ erDiagram
 
 ---
 
+### 1.3 Row counts (queried in Trino)
+
+Queried **2026-11-28** (`count(*)`, number of `cob_dt` / `snapshot_month` partitions, first..last). This is the only place in the docs with live row counts: refresh it when data is reloaded.
+
+| Table | Rows | Partitions | Range |
+|---|---|---|---|
+| `bronze.crm.customer` | 20 | 1 | 2026-11-23 |
+| `bronze.t24.account` | 400 | 2 | 2026-11-20, 2026-11-23 |
+| `bronze.t24.core_account` | 7 | 1 | 2026-11-23 |
+| `bronze.t24.transaction` | 10,000 | 5 | 2026-11-16..20 (2,000/day) |
+| `bronze.payment.merchant_transaction` | 10 | 1 | 2026-11-21 |
+| `bronze.los.loan_product` | 6 | 1 | 2026-11-23 |
+| `bronze.los.loan_application` | 60 | 1 | 2026-11-23 |
+| `bronze.los.loan_contract` | 30 | 1 | 2026-11-23 |
+| `bronze.los.repayment` | 110 | 74 | 2026-07-09..11-23 (by `payment_date`) |
+| `bronze.card.card` | 2,000 | 1 | 2026-11-23 |
+| `bronze.card.card_txn` | 50,000 | 5 | 2026-11-23..27 (10,000/day) |
+| `bronze.ref.branch` | 258 | 5 | 2026-11-23..27 (51/51/51/52/53) |
+| `bronze.ref.product` | 33 | 5 | 2026-11-23..27 (6/6/7/7/7) |
+| `bronze.ref.gl_mapping` | 32 | 5 | 2026-11-23..27 (6/6/6/7/7) |
+| `silver.base.dim_date` | 7,670 | — | calendar |
+| `silver.base.dim_dpd_classification` | 8 | — | rules |
+| `silver.base.dim_party` | 20 | 1 | 2026-11-23 |
+| `silver.base.dim_account` | 200 | 1 | 2026-11-20 |
+| `silver.base.dim_loan_product` | 6 | 1 | 2026-11-23 |
+| `silver.base.dim_loan_contract` | 30 | 1 | 2026-11-23 |
+| `silver.base.fact_account_balance` | 400 | 2 | 2026-11-20, 2026-11-23 |
+| `silver.base.fact_transaction` | 10,000 | 5 | 2026-11-16..20 |
+| `silver.base.fact_merchant_transaction` | 10 | 1 | 2026-11-21 |
+| `silver.base.fact_loan_balance` | 30 | 1 | 2026-11-23 |
+| `silver.base.fact_loan_application` | 60 | 1 | 2026-11-23 |
+| `silver.base.fact_repayment` | 110 | 74 | 2026-07-09..11-23 |
+| `silver.pii.dim_party_identity` | 20 | 1 | 2026-11-23 |
+| `silver.pii.dim_contact` | 20 | 1 | 2026-11-23 |
+| `gold.credit.dim_ews_rule` | 7 | — | rules |
+| `gold.credit.credit_portfolio_snapshot` | 14 | 1 | 2026-11-23 |
+| `gold.credit.credit_ews_snapshot` | 30 | 1 | 2026-11-23 (25 GREEN / 4 AMBER / 1 RED) |
+| `gold.credit.rpt_debt_group_transition` | 3 | 1 | month 2026-11-01 |
+| `gold.credit.rpt_loan_origination_funnel` | 60 | 1 | month 2026-11-01 |
+| `gold.c360.c360_customer_snapshot` | 40 | 2 | 2026-11-20, 2026-11-23 (20 customers) |
+| `gold.common.agg_party_cashflow_daily` | 400 | 5 | 2026-11-16..20 |
+| `gold.common.agg_transaction_daily` | 240 | 5 | 2026-11-16..20 |
+| `gold.common.agg_merchant_revenue_daily` | 6 | 1 | 2026-11-21 |
+
+---
+
 ## 2. Group A — Retail banking (`crm`, `t24`)
 
 ### 2.1 `crm.customer`
@@ -343,22 +393,7 @@ Card / wallet payments at merchants; future CDC **aggregate** source (e.g. reven
 
 **Seed:** 10 rows, `txn_ts` within the last 3 hours before seed time; 6 merchants (`MER001`–`MER006`); 1 `FAILED`.
 
----
-
-## 3.5 Group C — Loan origination (`los`, MySQL `los_db`)
-
-Separate **MySQL 8.4 LTS** container (`mysql-dungafk`, database `los_db`, UTF-8 `utf8mb4`, `+07:00`). Static literal seed files in `init-data/mysql/00..04.sql`. Cross-database logical links (no FK constraint): `customer_id` → `crm.customer.customer_id` (1..20), `disbursement_account` → `t24.account.account_num` (`CHAR(12)`).
-
-- **`los_db.loan_product`** (6 rows, PK `product_code`): `product_name` (Vietnamese utf8mb4), `product_type` (`ENUM('MORTGAGE','AUTO','CONSUMER','BUSINESS')`), `min_rate_pct` / `max_rate_pct` `DECIMAL(5,2)`, `max_term_months` `SMALLINT`, `is_secured` / `is_active` `TINYINT(1)`, `created_at` / `updated_at` `DATETIME`.
-- **`los_db.loan_application`** (60 rows, PK `application_id` 1..60, FK `product_code`): `customer_id`, `requested_amount` `DECIMAL(18,2)`, `term_months` `SMALLINT`, `branch_code` (`HN001`/`HN002`/`HCM01`/`HCM02`/`DN001`), `status` (`ENUM('SUBMITTED','APPROVED','REJECTED','CANCELLED')`), `application_date` `DATE` (indexed, incremental `event_col`), `decision_date` `DATE` (NULL while SUBMITTED/CANCELLED), `reject_reason`, `created_at` / `updated_at` `DATETIME`.
-- **`los_db.loan_contract`** (30 rows, PK `contract_id` = `application_id` 1..30, UNIQUE FK `application_id`): `customer_id`, `product_code`, `disbursement_account` `CHAR(12)`, `principal_amount` / `outstanding_balance` `DECIMAL(18,2)` (as of `2026-11-23`, consistent with `repayment`), `interest_rate_pct` `DECIMAL(5,2)`, `term_months`, `start_date` / `maturity_date` `DATE`, `days_past_due` `INT` (ids 23–27 OVERDUE: 15/30/45/60/95; 28–30 CLOSED with balance 0), `status` (`ENUM('ACTIVE','OVERDUE','CLOSED')`), `is_auto_debit` `TINYINT(1)`, `created_at` / `updated_at` `DATETIME`.
-- **`los_db.repayment`** (110 rows, PK `repayment_id` `BIGINT`, FK `contract_id`): actual payments received up to `2026-11-23` (ledger, not schedule). `installment_no` `SMALLINT` and `due_date` `DATE` are **NULL for extra prepayments**; `payment_date` `DATE` (indexed, incremental `event_col`, ≥ 2 rows/day on `2026-11-16..2026-11-23`); `amount_paid` / `principal_paid` / `interest_paid` / `penalty_paid` `DECIMAL(18,2)`; `channel` (`ENUM('AUTO_DEBIT','BRANCH','MOBILE','TRANSFER')`); `created_at` `DATETIME`.
-
-**MySQL data quirks:**
-- `TINYINT(1)` is read by MySQL Connector/J as `boolean` unless `tinyInt1isBit=false` is in the JDBC URL; bronze casts it to `int` (not boolean).
-- `ENUM` is read as `string`.
-- `DATETIME` has no time zone; read with `preferTimestampNTZ=true` and `connectionTimeZone=LOCAL` so values land in Iceberg as `timestamp(6)` (without time zone, no +7h shift).
-- Prepayment rows in `repayment` have `installment_no IS NULL` and `due_date IS NULL`.
+**Index:** `idx_merchant_transaction_txn_ts` on `txn_ts` (the bronze incremental window; added 2026-12-05, known_issues TU-008).
 
 ---
 
@@ -372,6 +407,12 @@ Second source system: the bank's **Loan Origination System** on **MySQL 8.4** (c
 **Seed:** all values are **static literals** (no `RAND()` / `NOW()`): a fresh volume always gives the same rows, and
 dates are fixed calendar dates (not relative to the seed time like the Postgres seeds). Balances and DPD are as of
 **2026-11-23**.
+
+**MySQL data quirks:**
+- `TINYINT(1)` is read by MySQL Connector/J as `boolean` unless `tinyInt1isBit=false` is in the JDBC URL; bronze casts it to `int` (not boolean).
+- `ENUM` is read as `string`.
+- `DATETIME` has no time zone; read with `preferTimestampNTZ=true` and `connectionTimeZone=LOCAL` so values land in Iceberg as `timestamp(6)` (without time zone, no +7h shift).
+- Prepayment rows in `repayment` have `installment_no IS NULL` and `due_date IS NULL`.
 
 ### 3b.1 `los_db.loan_product`
 
@@ -648,6 +689,18 @@ Common rules:
 - Duplicate keys in the source: the row of the latest bronze run wins (`dedup_order = "__batch_id DESC"`).
 - Tables are created on the first run, without `write.spark.accept-any-schema` (known_issues KI-033): add new columns
   with `ALTER TABLE ... ADD COLUMN`.
+- SCD tables (`scd1` / `scd2` / `scd3`: `dim_party`, `dim_account`, `pii.dim_party_identity`, `pii.dim_contact`) are
+  **merge-on-read** (`write.merge.mode` / `write.update.mode` / `write.delete.mode`, `SCD_TABLE_PROPERTIES` in
+  `jobs/common/jdbc.py`; existing tables altered 2026-12-05): a MERGE adds new rows + position-delete files instead of
+  rewriting data files; readers apply the deletes until compaction (`jobs/tuning/iceberg_maintenance.py`, TU-005 / TU-007).
+  Fact / snapshot tables stay copy-on-write.
+- Every SCD table is **written sorted by its natural key** (`sort-order`, `ALTER TABLE ... WRITE ORDERED BY`; set by
+  `load_patterns` on create, the 7 existing tables altered 2026-12-05): `dim_account` (account_num), `dim_party`,
+  `pii.dim_contact`, `pii.dim_party_identity` (customer_id), `dim_loan_contract` (contract_id), `dim_loan_product`
+  (product_code), `fact_loan_application` (application_id). New surrogate keys continue from the upper bound of the
+  sk column in the Iceberg `files` metadata (scan as fallback). Tuning TU-010 / TU-012.
+- Facts look up SCD2 dimensions filtered to the load date first
+  (`LEFT JOIN (SELECT * FROM dim WHERE DATE '{cob_dt}' BETWEEN valid_from AND valid_to) a ON a.key = b.key`), TU-013.
 - `*_sk` lookups in facts use the dimension version valid on the fact date; `-1` = not found.
 
 ### 5.2 PII protection (`jobs/common/pii.py`)
@@ -719,7 +772,14 @@ part of the change hash, so a new date with unchanged data leaves the row (and i
   3. `ifrs9_stage` (1 = ≤ 30 DPD, 2 = 31–90, 3 = > 90): IFRS 9 credit-impairment & Basel default staging.
 - **Contract level vs Customer level (SBV pull-up rule):** `debt_group_contract` / `is_npl_contract` reflect each contract's own DPD; `debt_group` = `MAX(debt_group_contract) OVER (PARTITION BY customer_id)` pulls all loans of the same customer up to their worst debt group for `is_npl` and provisioning.
 - **Simplifications:** no collateral deduction in specific provision, no CIC cross-bank debt-group adjustment, no restructured-debt rule, no qualitative classification.
-- **How to change rules:** edit `jobs/silver/reference/dpd_classification.csv`, re-run `silver__base__dim_dpd_classification.py`, then re-run `silver__base__fact_loan_balance` for the affected dates.
+- **Source of values:** SBV Circular 11/2021/TT-NHNN (quantitative debt groups 1–5, specific provision 0 / 5 / 20 / 50 / 100%,
+  general provision 0.75% on groups 1–4 and 0% on group 5) + IFRS 9 staging + standard collection buckets.
+- **Validity & continuity rule:** within each `(valid_from, valid_to)` period the `[dpd_from, dpd_to]` ranges must not
+  overlap and must cover `0..∞` without gaps (first row `dpd_from = 0`, last row `dpd_to` empty); the loader
+  `silver__base__dim_dpd_classification.py` checks this before writing.
+- **How to change rules:** edit `jobs/silver/reference/dpd_classification.csv` (for a new regulation close the old rows'
+  `valid_to` and add rows from the new effective date), re-run `silver__base__dim_dpd_classification.py`, then re-run
+  `silver__base__fact_loan_balance` for the affected dates (commands: README §7).
 
 Notes:
 - SCD2 history starts at the first silver load. Bronze snapshots for past dates (backfill) hold the state at run time,
@@ -737,14 +797,29 @@ Catalog **`gold`** (warehouse `s3://lakehouse/gold/`, own REST service `iceberg-
 - **Periods & partitioning (G4–G5):**
   - `daily`: partitioned by `cob_dt`; `overwrite_partitions` replaces `cob_dt = DATE '{cob_dt}'`.
   - `monthly`: partitioned by `snapshot_month` (first day of month); `as_of_dt` = `MAX(cob_dt)` of `main_table` inside that month; `overwrite_partitions` replaces `snapshot_month = DATE '{month_start}'`.
-- **Placeholders:** `{cob_dt}`, `{next_dt}`, `{month_start}`, `{month_end}`, `{prev_month_end}`.
+- **Placeholders:** `{cob_dt}`, `{next_dt}`, `{month_start}`, `{month_end}`, `{prev_month_end}`, and
+  `{lookup.<name>}` = value of `source.lookups.<name>` (a one-value SQL run once per date before the job SQL,
+  pasted as `DATE '...'` / `CAST(NULL AS DATE)`): used for "latest / previous loan date" in c360, EWS and debt
+  transition so the fact is pruned to one partition (TU-011).
 - **No ratios stored (G8):** store numerators and denominators (money sums as `DECIMAL(20,2)`, counts as `BIGINT`); BI divides. All tables carry `_batch_id` and `_updated_at`, no `_row_hash`.
 
 ### 6.2 EWS rules (`gold.credit.dim_ews_rule`)
 - Loaded from `jobs/gold/reference/ews_rules.csv` (7 rules) by `jobs/gold/credit/gold__credit__dim_ews_rule.py` (full rebuild, validates allowed metrics, operators `>`, `>=`, `<`, `<=`, `=`, `between`, levels `WATCH=1`/`AMBER=2`/`RED=3`, non-negative `points`, and non-overlapping validity periods per `rule_code`).
+- **CSV columns** (`jobs/gold/reference/ews_rules.csv`):
+
+  | Column | Meaning |
+  |---|---|
+  | `rule_code` | Unique signal code (e.g. `DPD_1_30`, `LATE_90D`); no overlapping validity periods per code |
+  | `metric` | Metric computed in `gold__credit__credit_ews_snapshot.yaml` step1: `max_dpd`, `debt_group`, `late_cnt_30d`, `late_cnt_90d`, `penalty_cnt_90d`, `dpd_change`, `debt_group_change` (a new metric needs code in step1 **and** in `ALLOWED_METRICS` of the loader) |
+  | `operator` | `>`, `>=`, `<`, `<=`, `=`, `between` |
+  | `threshold_1`, `threshold_2` | `between` needs both with `threshold_1 <= threshold_2`; other operators leave `threshold_2` empty |
+  | `ews_level` | `WATCH` (rank 1), `AMBER` (2), `RED` (3) |
+  | `points` | Non-negative integer added to `ews_score` when the rule fires |
+  | `valid_from`, `valid_to` | Effective period (`valid_to` empty = open-ended) |
+  | `description` | Plain-language explanation |
 - **How to change a rule:** never edit an active row in place — close `valid_to` on the old row, append a new row with the new threshold and `valid_from`, re-run `gold__credit__dim_ews_rule.py`, then re-run `gold__credit__credit_ews_snapshot` for the affected `cob_dt` date(s).
 
-### 6.3 Gold tables (8 tables)
+### 6.3 Gold tables (9 tables)
 
 | Table | Period / Partition | Main source | Grain | Key columns |
 |---|---|---|---|---|
@@ -757,6 +832,8 @@ Catalog **`gold`** (warehouse `s3://lakehouse/gold/`, own REST service `iceberg-
 | `gold.common.agg_party_cashflow_daily` | daily / `cob_dt` | `silver.base.fact_transaction` | `cob_dt × customer_id × channel` | `txn_cnt`, `success_cnt`, `failed_cnt`, `in_amount`, `out_amount`, `net_amount` (`in − out`, SUCCESS only) |
 | `gold.common.agg_transaction_daily` | daily / `cob_dt` | `silver.base.fact_transaction` | `cob_dt × channel × transaction_type × transaction_status × direction` | `txn_cnt`, `amount`, `customer_cnt` (**non-additive** distinct count across rows) |
 | `gold.common.agg_merchant_revenue_daily` | daily / `cob_dt` | `silver.base.fact_merchant_transaction` | `cob_dt × merchant_id × merchant_name × category` | `txn_cnt`, `success_cnt`, `failed_cnt`, `pending_cnt`, `success_amount`, `total_amount` |
+
+`c360_customer_snapshot` takes its 30-day transaction figures (`txn_cnt_30d`, `txn_in_amt_30d`, `txn_out_amt_30d`, `last_txn_dt`) from `gold.common.agg_party_cashflow_daily` (since 2026-12-05, TU-006; before: from `silver.base.fact_transaction` + `dim_party`), so the cashflow job of the 30 previous days must have run first. Same values (checked on the real table and on 1M fake rows).
 
 ### 6.4 Reconciliation results (verified in Trino, 2026-11-27)
 - `dim_ews_rule`: **7** rules.
@@ -815,44 +892,3 @@ Keep in mind when designing silver / gold:
     Both hold in the seed (20 / 20 matches). Silver should still treat a miss as unknown (`-1`).
 
 ---
-
-## 8. Change log
-
-| Date | Change |
-|---|---|
-| 2026-11-24 | Document created from `init-sql/postgres/01–05` and `jobs/ingest_data/ingest_minio.py`. Row counts taken from seed scripts (Docker was not running; not yet checked against the live DB). |
-| 2026-11-24 | Added Mermaid diagrams: data flow through layers (1.1) and full table relationship diagram (1.2). |
-| 2026-11-24 | **Source split into domain schemas**: `crm` (customer), `core_banking` (account, transaction, core_account), `payment` (merchant_transaction); `public` keeps only the Iceberg catalog tables. New `init-sql/postgres/00_create_schemas.sql`; seeds use qualified names. Live DB migrated with `ALTER TABLE … SET SCHEMA` (no data loss, row counts 20/200/10000/7/10 verified). **Bronze split by domain**: Parquet `s3a://lab/bronze/<domain>/<table>/`, Iceberg `lakehouse.bronze_<domain>.<table>`; `_source` = `postgres.<schema>.<table>`. Old `bronze/<table>` Parquet folders and `lakehouse.bronze.*` Iceberg tables were deleted. |
-| 2026-11-24 | **Iceberg catalog moved to its own database** `iceberg_catalog` (`ICEBERG_CATALOG_DB` in `.env`), separate from the banking source DB. `iceberg_tables` / `iceberg_namespace_properties` copied with `pg_dump` (5 tables, 6 namespace properties, identical md5); `iceberg-rest` now points at the new DB. New init script `init-sql/postgres/00_create_iceberg_catalog_db.sh`. Old copies in the source DB's `public` schema dropped after verification — `public` is now empty. |
-| 2026-11-24 | **Bronze rebuilt with `cob_dt`**: new job `jobs/bronze/ingest_bronze.py` + task registry `jobs/bronze/bronze_tables.py`, Iceberg only, partition `cob_dt` (default D-1, UTC+7), overwrite-by-partition. Snapshot load for `customer`, `account`, `core_account`; incremental by event date for `transaction`, `merchant_transaction`. New columns `cob_dt`, `_load_type`, `_batch_id`, `_row_hash` (kept `_source`, `_ingested_at`); timestamps read as TIMESTAMP_NTZ (fixes a +7h date shift). Plain-Parquet bronze (`s3a://lab/bronze/`) and `partition_date` dropped. |
-| 2026-11-24 | Cut-over: old bronze (Iceberg tables without `cob_dt`, Parquet `s3a://lab/bronze/`), test tables and `jobs/ingest_data/ingest_minio.py` deleted. Lakehouse is empty; no backfill run yet. |
-| 2026-11-24 | Docs cleanup: section 1 no longer mentions Parquet bronze folders; section 5 records that silver reads bronze Iceberg and notes that backfilled snapshot partitions hold run-time state. No data change. |
-| 2026-11-24 | **One bronze job per table**: `jobs/bronze/<domain>/ingest_<table>.py` (5 jobs) + shared `jobs/bronze/bronze_lib.py`; new option `--namespace-prefix` for test runs. Same load strategy, partitioning and columns as before. The all-tables job moved to `jobs/bronze/auto/` (parked). Tested on the cluster in `test_bronze_*` namespaces (row counts 20/200/7, transaction 2,000/day for 11-16..11-20, merchant_transaction 10 on 11-21, idempotent re-run), test namespaces dropped. |
-| 2026-11-24 | **Bronze jobs made fully standalone** (user request): each `jobs/bronze/<domain>/ingest_<table>.py` has its own source query, write, checks and command line; the only shared code is `add_technical_columns()` in the new `jobs/bronze/bronze_columns.py`. `jobs/bronze/bronze_lib.py` deleted. Snapshot jobs no longer accept `--from-dt/--to-dt`. Same load strategy, partitioning and columns; tested in `test_bronze_*` (20/200/7 rows, transaction 2,000/day 11-16..11-20, merchant_transaction 10 on 11-21, idempotent re-run, `_row_hash` equal to the live bronze rows), test namespaces dropped. |
-| 2026-11-24 | Bronze jobs simplified (user request): duplicate-key check, `cache()` and source-vs-bronze row-count check removed — one JDBC read, one Iceberg write per `cob_dt`; `PRIMARY_KEY` constant dropped from the jobs (keys stay documented in 4.2). Validation will be designed separately. Tested in `test_bronze_*` (counts checked from Trino outside the jobs: 20/200/7, transaction 2,000/day, merchant_transaction 10), dropped afterwards. |
-| 2026-11-24 | **CSV-driven bronze jobs** in `jobs/bronze/auto/`: table list `bronze_jobs.csv` (`domain,table,load_type,event_col,active`, validated by `job_config.py`); approach B `ingest_table.py --domain --table`; approach A `generate_jobs.py` → `auto/generated/<domain>/ingest_<table>.py` from `auto/templates/` (folder wiped on every run); `run_domain.py` runs a domain table by table, one Spark app each, failures to `logs/bronze/errors.log`. Old `auto/ingest_bronze.py` + `auto/bronze_tables.py` replaced. Same tables, columns, load strategy. Tested in `test_bronze_*` with both approaches (all 5 tables, backfill skips snapshot tables, failing table logged and the next table still ran), test data and logs removed. |
-| 2026-11-24 | **Column / row subsets and partial reload** for all bronze jobs (hand-written, auto/param, auto/generate): `COLUMNS` / CSV `columns` (subset of columns), `SOURCE_FILTER` / CSV `source_filter` (fixed WHERE, case 1), `--where` partial reload (case 2: replace only matching rows of a `cob_dt` partition, one atomic commit). New technical column `_source_filter` (NULL = no filter). CSV is now `domain,source_table,target_table,load_type,event_col,columns,source_filter,active` (target name may differ from the source); hand-written job constant `TABLE` renamed `TARGET_TABLE`. Real CSV rows unchanged in meaning (no filter, all columns, same names). Tested in `test_bronze_*` incl. renamed targets, column subsets, filters (counts equal to Postgres: 19 / 170 / 9) and partial reloads; test tables dropped. |
-| 2026-11-24 | **Explicit StructType schema** in every bronze job: `COLUMNS` replaced by `SCHEMA` (one `StructField` per column, cast after the JDBC read); CSV `columns` is now `name:type|...` (quoted cell). The 5 jobs and the CSV declare all columns with the types bronze already had (int, string, date, decimal(15,2)/(18,2), timestamp_ntz), so existing tables are unchanged — verified by comparing DESCRIBE of test tables (all 3 job kinds) with the live bronze tables. A custom schema test (subset + casts to double / string) worked; test tables dropped. |
-| 2026-11-25 | Job naming `<layer>__<table>.py` (e.g. `jobs/bronze/crm/bronze__customer.py`); CSV tooling moved to `jobs/auto/` (`generate/generate_bronze_job/`, `generate/generate_sql/` reserved). The bronze job files are now generated straight into `jobs/bronze/<domain>/` from `bronze_jobs.csv`. No change to tables, columns or load strategy (all 3 ways tested in test namespaces, 20 / 2,000 / 10 rows). |
-| 2026-11-25 | Job configuration split into two files: `jobs/auto/bronze_tables.csv` (one row per job) and `jobs/auto/bronze_columns.csv` (one row per column, `column_name,data_type`, file order = load order) — replaces `bronze_jobs.csv` and its `columns` cell. Generated jobs identical to before the split; no change to tables or columns. |
-| 2026-11-25 | `bronze_tables.csv`: `domain` split into `source_domain` (Postgres schema) and `target_domain` (bronze namespace / job folder); `bronze_columns.csv` keyed by `target_domain`. New `jobs/auto/validate/` checks both files and the source in Postgres (known_issues KI-018..KI-030). Current values unchanged (source = target domain); generated jobs identical. |
-| 2026-11-25 | **One Iceberg catalog per layer**: bronze tables are now `bronze.<domain>.<table>` in Spark and Trino (was `lakehouse.bronze_<domain>.<table>`). New REST service `iceberg-rest-bronze-dungafk` + registry database `iceberg_catalog_bronze`, warehouse `s3://lakehouse/bronze/`. The 5 existing tables were registered into the new catalog with `register_table` (data and snapshot history kept, files stay under `s3://lakehouse/bronze_<domain>/`); row counts unchanged (20 / 400 / 7 / 10,000 / 10). Test runs use `--test` → `bronze.test_<domain>`. |
-| 2026-11-25 | Old Iceberg registry database `iceberg_catalog` (catalog `lakehouse`) dropped (user OK); only `iceberg_catalog_bronze` remains. No data change: table metadata and files are on MinIO. |
-| 2026-11-25 | Technical column `_source_filter` removed (user decision: the filter is not stored) — dropped from `bronze.core_banking.transaction` and `bronze.payment.merchant_transaction`. Incremental jobs: `source_filter` is now **required** and is the date window, with `{cob_dt}` / `{next_dt}` (transaction: `transaction_date >= DATE '{cob_dt}' AND transaction_date < DATE '{next_dt}'`, merchant_transaction: same on `txn_ts`; default cob_dt = T-1). **Init**: the first run of an incremental job (table missing) loads the whole source table, `cob_dt` = date of `event_col`, `_load_type` = `init`. New validations KI-031 / KI-032. Tested in `bronze.test_*` (init 10,000 rows over 5 days, T-1, backfill, partial reload), dropped afterwards. |
-| 2026-11-26 | **Silver layer built**: catalog `silver` (namespaces `base`, `pii`), shared load patterns `jobs/common/load_patterns.py` (merge_upsert, overwrite_where, scd1, scd2, scd3; auto-increment surrogate keys) and PII functions `jobs/common/pii.py` (AES-256-GCM, keyed hash, masks; keys in `.env`). 8 Spark SQL jobs `jobs/silver/<namespace>/silver__<table>.py`. Loaded: dim_party 20, dim_account 200, dim_date 7,670, fact_account_balance 400 (2026-11-20 / 23), fact_transaction 10,000 (2026-11-16..20, no missing sk), fact_merchant_transaction 10, pii.dim_party_identity 20, pii.dim_contact 20. Tested first in `silver.test_*` (SCD1/2/3 change cases, same-date re-run, out-of-order date refused, idempotent re-run writes 0 rows), test namespaces dropped. |
-| 2026-11-26 | **`_row_hash` removed where it is not used** (user decision): dropped from the 5 bronze tables (`add_technical_columns` no longer adds it; `ALTER TABLE ... DROP COLUMN` run with Spark — Trino refused, known_issues KI-036) and from `silver.base.fact_account_balance` (overwrite pattern, `overwrite_where` no longer adds it). Kept on the SCD / merge_upsert tables (dim_party, dim_account, pii.*, fact_transaction, fact_merchant_transaction). `_batch_id` kept everywhere. Row counts unchanged (20 / 400 / 7 / 10,000 / 10; fact_account_balance 400). Verified: bronze customer `--test` run, fact_account_balance re-run for 2026-11-23. |
-| 2026-11-26 | Option `--test` (test namespaces `bronze.test_<domain>`, `silver.test_<namespace>`) removed from every job, the templates (bronze jobs regenerated), `auto/param/ingest_table.py` and `auto/run_domain.py` (user decision): jobs always write to the real tables. No change to tables or data. |
-| 2026-11-26 | **No default business date** (user decision): `default_cob_dt()` (yesterday, UTC+7) removed; every job (bronze generated / param, run_domain, silver) requires `--cob-dt` or `--from-dt/--to-dt` (range kept for backfill) and stops with `a business date is required` otherwise. No change to tables or data. |
-| 2026-11-26 | **Date optional again, no date = full load** (user decision, replaces the "date required" rule of the same day): bronze snapshot jobs → `cob_dt` = T-1; bronze incremental jobs → whole source table, `cob_dt` = date of `event_col`, dynamic overwrite of the partitions present, new `_load_type = full` (batch id `<table>_full_<run>`), `--where` needs a date; silver jobs → every `cob_dt` of the bronze source (SCD2 dims from the latest version). Tested: `bronze__transaction.py` without a date replaced 2026-11-16..20 (2,000 rows each, 10,000 total, one commit). |
-| 2026-11-26 | `_batch_id` shortened to `<table>_<run start UTC yyyymmddThhmmss>` (user decision: `cob_dt` and the load type already have their own columns) in every bronze and silver job; one value per run. Existing rows keep the old form until their date is reloaded. Tested: `bronze__customer --cob-dt 2026-11-23` → `customer_20261126T053116`. |
-| 2026-11-26 | Bronze column `_ingested_at` removed (user decision: the run time is already in `_batch_id`): `add_technical_columns` no longer adds it, dropped from the 5 bronze tables with Spark `ALTER TABLE ... DROP COLUMN` (row counts unchanged 20 / 400 / 7 / 10,000 / 10). Silver jobs now de-duplicate on `_batch_id DESC` instead of `_ingested_at DESC`. Tested: `silver__fact_transaction --cob-dt 2026-11-20` (0 rows changed). |
-| 2026-11-26 | Column `cob_dt` added to the silver dimensions `base.dim_party`, `base.dim_account`, `pii.dim_party_identity`, `pii.dim_contact` (user request; facts already had it): date of the load that last wrote the row, excluded from the change hash (`load_patterns.DIM_NOT_HASHED`). Added with Trino `ALTER TABLE ... ADD COLUMN`, existing rows filled from their old `_batch_id` (`<table>_<cob_dt>_<run>`): dim_account 2026-11-20 (200), the others 2026-11-23 (20 each). Tested: `silver__dim_account --cob-dt 2026-11-23` (0 rows changed, cob_dt kept). |
-| 2026-11-26 | **Domain `core_banking` renamed to `t24`** across Postgres (`ALTER SCHEMA core_banking RENAME TO t24`), Iceberg bronze (`bronze.t24.*`, `_source` updated to `postgres.t24.<table>`), seed scripts, CSV configs and docs. **Job naming unified** to `<layer>__<domain>__<table>` (`bronze__crm__customer.py`, `bronze__t24__*.py`, `silver__base__*.yaml`, `silver__pii__*.yaml`; `dim_date` renamed `silver__base__dim_date.py`). |
-| 2026-11-26 | **Silver refactored to YAML configs + generic runner `jobs/silver/run_silver.py`**: 7 Python silver jobs replaced by 7 YAML configs (`write_mode`: `overwrite_partitions`, `append`, `scd1`, `scd2`, `scd3`; added `append()` to `jobs/common/load_patterns.py`). `silver.base.fact_transaction` and `silver.base.fact_merchant_transaction` switched from `merge_upsert` to `overwrite_partitions` on `cob_dt`; `_row_hash` dropped from both tables (kept on SCD1/2/3 tables only). Verified V1–V6 + Trino counts (all unchanged, `fact_transaction` has 0 `account_sk = -1` and no `_row_hash`). |
-| 2026-11-27 | **Added `los` domain (MySQL 8.4 LTS `los_db`) to Bronze**: new service `mysql-dungafk` (:3306) with static seed (`loan_product` 6, `loan_application` 60, `loan_contract` 30, `repayment` 110); Spark/Jupyter images rebuilt with MySQL Connector/J 8.4.0 + PyMySQL 1.1.1; `source_system` (`postgres` \| `mysql`) added to `bronze_tables.csv`, `Jdbc`, `bronze_columns.py` (`_source = <source_system>.<db>.<table>`), `validate/` (`KI-038`), templates and `ingest_table.py`. 4 new bronze tables `bronze.los.*` loaded and verified in Trino alongside re-runs of all 5 Postgres bronze jobs. |
-| 2026-11-27 | **Switched `bronze.los.loan_application` from incremental to daily snapshot** (user decision, resolves quirk 16 so status changes after filing date are captured): table dropped (`DROP TABLE ... PURGE`, user OK) and reloaded for `2026-11-23` (60 rows, 1 partition, `_load_type = 'snapshot'`); `bronze__loan_application_task.py` updated to `COB_DT_ONLY`. |
-| 2026-11-27 | **Silver layer for `los` built (6 tables in `silver.base`)**: `dim_dpd_classification` (8 rules from `jobs/silver/reference/dpd_classification.csv`, SBV Circular 11/2021 + IFRS 9), `dim_loan_product` (SCD2, 6 rows), `dim_loan_contract` (SCD2, 30 rows: 22 ACTIVE / 5 OVERDUE / 3 CLOSED), `fact_loan_balance` (`overwrite_partitions`, 30 rows, `SUM(outstanding_balance) = 23,704,874,998.00`, contract NPL 1 / 200M vs customer NPL 2 / 1,960M ≈ 8.27%, 0 missing SK), `fact_repayment` (`overwrite_partitions`, 110 rows over 2026-07-09..11-23, 13 prepayments, 6 with penalty, 0 missing SK), `fact_loan_application` (SCD1 accumulating snapshot, 60 rows: 30 APPROVED/disbursed, 15 REJECTED, 5 CANCELLED, 10 SUBMITTED). All 6 jobs verified idempotent on re-run. |
-| 2026-11-27 | **New source system: MySQL `los_db` (domain `los`, group C)**, section 3b: `loan_product` (6), `loan_application` (60), `loan_contract` (30), `repayment` (110), static seed `init-sql/mysql/00–04`. Bronze 4.2 / 4.3 / 4.4: four `los` rows (`source_system = mysql`), `_source` = `<source_system>.<schema or db>.<table>`, MySQL type mapping. Bronze jobs for `los` not generated / loaded yet. Quirks 14–19 added, incl. an **open** double-encoding bug in Vietnamese text. Verified against the live MySQL (counts, status / DPD / channel distributions, 2 repayments per day 11-16..11-23, hex of `product_name`). Section numbered 3b to keep the links to sections 4–8. |
-| 2026-11-27 | Merged with the los implementation notes: duplicate `los` rows in 4.2 and the duplicate MySQL type table in 4.4 removed; 4.2 states the generated / loaded los jobs (6 / 30 on 2026-11-23, 60, 110 — same counts as MySQL); quirk 14 now records the fixed double-encoding (`SET NAMES utf8mb4`, reseed; checked by hex in MySQL and Trino); lineage diagram shows `bronze.los` as built. |
-| 2026-11-27 | **Added SFTP source (`source_system = sftp`) for domains `card` and `ref` (5 Bronze tables)**: new `jobs/common/sftp.py` (key-based SSH auth via `SFTP_KEY_PATH` in `secrets/`, `paramiko` + `openpyxl` installed in `docker/jupyter/Dockerfile`), integrated into `bronze_tables.csv`, `bronze_columns.csv`, `validate/`, templates and `ingest_table.py`. Renamed `init-sql/` → `init-data/` and added `init-data/sftp/` sample files (`2026-11-23`). Loaded & verified in Trino: `bronze.card.card` 2,000 (`11-23`), `bronze.card.card_txn` 50,000 (`11-23..11-27`, 10,000/day), `bronze.ref.branch` 51/51/51/52/53, `bronze.ref.product` 6/6/7/7/7, `bronze.ref.gl_mapping` 6/6/6/7/7 (all `ref.*` stored raw as `string`). Re-runs verified idempotent; missing daily file raises `FileNotFoundError`. |
-| 2026-11-27 | **Gold layer phase 1 built (catalog `gold`, 8 tables)**: new `iceberg-rest-gold-dungafk` (:8183) + Postgres registry DB `iceberg_catalog_gold` + Spark/Trino catalog `gold`; new runner `jobs/gold/run_gold.py` (enforces no-bronze rule G2, daily/monthly periods, `overwrite_partitions`, no PII); EWS rules as data (`jobs/gold/reference/ews_rules.csv` → `gold.credit.dim_ews_rule`, 7 rules); 7 YAML marts (`credit_portfolio_snapshot`, `credit_ews_snapshot`, `rpt_debt_group_transition`, `rpt_loan_origination_funnel`, `c360_customer_snapshot`, `agg_party_cashflow_daily`, `agg_transaction_daily`, `agg_merchant_revenue_daily`). V1–V10 and all Trino reconciliations against Silver passed. |

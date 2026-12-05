@@ -15,10 +15,23 @@ jdbc.py — ALL database access of the jobs, in one class: Jdbc.
 pyspark, psycopg2 and pymysql are imported only inside the methods that need them, so jobs/auto/validate can use
 connect() without loading Spark.
 """
+import math
 import os
 from typing import Dict, Optional, Sequence
 
 JDBC_FETCH_SIZE = "5000"                     # rows fetched per round trip by the JDBC driver
+
+# Parallel JDBC read (tuning TU-003): big source tables are read by several Spark tasks, each with its own
+# connection and its own range of `split column` (an indexed, roughly evenly spread integer column).
+# Only used when the rows to read (after the date window) reach MIN_ROWS_TO_SPLIT and the job has more than one core
+# (spark-submit --conf spark.cores.max=N). Measured (TU-003): 10M rows full load 29.4 s → 16.5 s with 4 cores; a
+# 2M-row day was NOT faster (8.5 s with one query, 10.2 s split), hence the 5M threshold.
+PARALLEL_READS: Dict[str, str] = {           # "<schema>.<table>" → split column
+    "t24.transaction": "transaction_id",
+}
+MIN_ROWS_TO_SPLIT = 5_000_000
+ROWS_PER_READ_PARTITION = 1_250_000
+MAX_READ_PARTITIONS = 8
 
 # Per-system connection defaults, JDBC driver, URL format and identifier quote character.
 # MySQL requires backticks for identifiers ("col" is treated as a string literal) and tinyInt1isBit=false so
@@ -67,6 +80,15 @@ SILVER_TABLE_PROPERTIES = {
     "write.format.default": "parquet",
     "write.parquet.compression-codec": "snappy",
 }
+# SCD dimensions (load_patterns scd1 / scd2 / scd3): merge-on-read, so a MERGE writes only the new rows + small
+# position-delete files instead of rewriting every data file that holds a changed key (tuning TU-005: 2M accounts,
+# 1 % changed: 22.1 s → 15.8 s). Readers apply the delete files until the table is compacted
+# (jobs/tuning/iceberg_maintenance.py, TU-007).
+SCD_TABLE_PROPERTIES = dict(SILVER_TABLE_PROPERTIES, **{
+    "write.merge.mode": "merge-on-read",
+    "write.update.mode": "merge-on-read",
+    "write.delete.mode": "merge-on-read",
+})
 
 
 class Jdbc:
@@ -97,7 +119,8 @@ class Jdbc:
         return self._cfg["url_tpl"].format(host=self.host, port=self.port, database=self.database)
 
     # ------------------------------------------------------------------------ Source DB
-    def read(self, spark, source_table: str, schema=None, conditions: Sequence[str] = ()):
+    def read(self, spark, source_table: str, schema=None, conditions: Sequence[str] = (),
+             split_column: Optional[str] = None):
         """Read a source table with Spark (JDBC) and return a DataFrame.
 
         Args:
@@ -105,14 +128,15 @@ class Jdbc:
             schema:       StructType of the columns to read and their types (the job's SCHEMA); None = all columns
                           with the types the source gives.
             conditions:   SQL predicates run IN THE SOURCE DB, AND-ed, e.g. ["payment_date >= DATE '2026-11-20'"].
+            split_column: integer column to split a big read into parallel range queries; default
+                          PARALLEL_READS[source_table] (None = always one query). See _read_partitions().
         Column names are quoted with the system's identifier quote ("col" in Postgres, `col` in MySQL).
         """
         q = self._cfg["quote"]
         select = ", ".join(f"{q}{f.name}{q}" for f in schema.fields) if schema else "*"
-        query = f"SELECT {select} FROM {source_table}"
-        if conditions:
-            query += " WHERE " + " AND ".join(f"({c})" for c in conditions)
-        df = (
+        where = (" WHERE " + " AND ".join(f"({c})" for c in conditions)) if conditions else ""
+        query = f"SELECT {select} FROM {source_table}{where}"
+        reader = (
             spark.read.format("jdbc")
             .option("url", self.url)
             .option("user", self.user)
@@ -121,10 +145,37 @@ class Jdbc:
             .option("fetchsize", JDBC_FETCH_SIZE)
             # keep source timestamps as they are (no +7h shift, known_issues KI-002)
             .option("preferTimestampNTZ", "true")
-            .option("query", query)
-            .load()
         )
-        return self.apply_schema(df, schema)
+        split_column = split_column or PARALLEL_READS.get(source_table)
+        # with one core the range queries run one after the other: slower than one query (measured, TU-003)
+        app_cores = int(spark.conf.get("spark.cores.max", "1"))
+        bounds = self._read_partitions(source_table, where, split_column) if split_column and app_cores > 1 else None
+        if bounds:
+            # Spark splits [lower, upper] into num_partitions ranges of split_column, one query (task) each.
+            # "query" cannot be combined with partitionColumn, so the query becomes a derived table.
+            lower, upper, parts = bounds
+            reader = (reader.option("dbtable", f"({query}) src")
+                      .option("partitionColumn", split_column)
+                      .option("lowerBound", str(lower)).option("upperBound", str(upper))
+                      .option("numPartitions", str(parts)))
+            print(f"  · parallel JDBC read: {parts} range queries on {split_column} [{lower}, {upper}]")
+        else:
+            reader = reader.option("query", query)
+        return self.apply_schema(reader.load(), schema)
+
+    def _read_partitions(self, source_table: str, where: str, split_column: str):
+        """(lower, upper, num_partitions) for a parallel read, or None when the rows to read are fewer than
+        MIN_ROWS_TO_SPLIT (one query is then as fast). Costs one MIN / MAX / COUNT query on the source."""
+        q = self._cfg["quote"]
+        with self.connect() as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT MIN({q}{split_column}{q}), MAX({q}{split_column}{q}), COUNT(*) "
+                        f"FROM {source_table}{where}")
+            lower, upper, rows = cur.fetchone()
+            cur.close()
+        if not rows or rows < MIN_ROWS_TO_SPLIT:
+            return None
+        return int(lower), int(upper), min(MAX_READ_PARTITIONS, math.ceil(rows / ROWS_PER_READ_PARTITION))
 
     def connect(self, timeout: int = 10):
         """Plain Python DB connection (no Spark) for auto/validate checks (psycopg2 for Postgres, PyMySQL for MySQL).

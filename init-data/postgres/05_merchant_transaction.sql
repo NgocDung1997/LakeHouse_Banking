@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS payment.merchant_transaction (
     created_at    TIMESTAMP       NOT NULL DEFAULT NOW()
 );
 
+-- The bronze incremental job filters a one-day window on txn_ts: without this index every daily run scans the whole
+-- table (tuning TU-008 in docs/known_issues.md)
+CREATE INDEX IF NOT EXISTS idx_merchant_transaction_txn_ts ON payment.merchant_transaction (txn_ts);
+
 -- Seed: today's transactions so Spark has data right after startup
 INSERT INTO payment.merchant_transaction (merchant_id, merchant_name, category, amount, txn_status, account_id, txn_ts)
 VALUES

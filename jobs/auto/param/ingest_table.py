@@ -5,7 +5,8 @@ Approach B — one parameterised bronze job; settings come from jobs/auto/bronze
 Bronze: Postgres <source_table> → bronze.<target_domain>.<target_table>, one partition per cob_dt
 --domain / --table = the TARGET table of the job. The date is optional:
     snapshot:    --cob-dt, or none = yesterday (T-1, UTC+7)
-    incremental: --cob-dt / --from-dt..--to-dt = source_filter with {cob_dt} / {next_dt} per date;
+    incremental: --cob-dt = source_filter with {cob_dt} / {next_dt}; --from-dt..--to-dt (JDBC) = ONE query on
+                 event_col for the whole range + ONE commit (TU-023), SFTP = one date (file) at a time;
                  none = FULL LOAD of the whole source table, cob_dt = date of event_col per row, every partition present
                  is replaced (others kept). The first run (table missing) is always such a full load (INIT).
 
@@ -32,7 +33,7 @@ _AUTO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(_AUTO_DIR))  # jobs/
 sys.path.insert(0, _AUTO_DIR)
 from bronze.bronze_columns import add_technical_columns  # noqa: E402
-from common.dates import cob_dates, default_cob_dt, fill_window, is_full_load, run_stamp  # noqa: E402
+from common.dates import cob_dates, default_cob_dt, fill_window, is_full_load, range_window, run_stamp  # noqa: E402
 from common.jdbc import Jdbc  # noqa: E402
 from common.load_patterns import overwrite_partition, overwrite_present_partitions  # noqa: E402
 from common.parsers import add_date_options, check_date_options, parse_where  # noqa: E402
@@ -137,7 +138,26 @@ def main() -> int:
                 print(f"  ✘ {exc}")
                 return 1
         mode = f"PARTIAL RELOAD where {args.where}" if args.where else job.load_type
-        for cob_dt in cob_dates(args) or [default_cob_dt()]:   # snapshot without a date: T-1
+        dates = cob_dates(args)
+        if job.load_type == INCREMENTAL and job.source_system != "sftp" and len(dates) > 1:
+            # RANGE (--from-dt/--to-dt): ONE source query for every date + ONE commit replacing the whole range
+            # (dates without events become empty, like a per-date run). 30 dates: 37.1 s -> 20.4 s (TU-023)
+            first, last = dates[0], dates[-1]
+            window = range_window(job.event_col, first, last)
+            batch_id = f"{job.target_table}_{stamp}"
+            print(f"▶ [{first} .. {last}] {job.source_table} ({mode}, {window}) → {target}")
+            try:
+                raw_df = reader.read(spark, job.source_table, schema, [window] + ([args.where] if args.where else []))
+                df = add_technical_columns(raw_df, F.to_date(F.col(job.event_col)), job.load_type, job.source_table,
+                                           batch_id, source_system=job.source_system)
+                overwrite_partition(spark, df, target, f"cob_dt BETWEEN DATE '{first}' AND DATE '{last}'",
+                                    args.where, merge_schema=True, create_table=Jdbc.create_bronze_table)
+                print(f"  ✔ written, batch {batch_id}")
+                return 0
+            except Exception as exc:
+                print(f"  ✘ {exc}")
+                return 1
+        for cob_dt in dates or [default_cob_dt()]:   # snapshot without a date: T-1
             batch_id = f"{job.target_table}_{stamp}"
             conditions = source_conditions(job, cob_dt, args.where)
             print(f"▶ [{cob_dt}] {job.source_table} ({mode}{', ' + conditions[0] if conditions else ''}) → {target}")

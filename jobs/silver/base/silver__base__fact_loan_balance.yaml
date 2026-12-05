@@ -20,6 +20,7 @@ job_description:
     - cob_dt
 source:
   type: spark
+  date_range: true          # SQL reads {from_dt} .. {to_dt} at once (TU-024)
   main_table: bronze.los.loan_contract
   pipeline:
     step1:
@@ -39,19 +40,21 @@ source:
                b.outstanding_balance,
                b.days_past_due
         FROM bronze.los.loan_contract b
-        LEFT JOIN silver.base.dim_loan_contract c
+        -- SCD2 dims are cut to the versions valid in the loaded dates BEFORE the join (tuning SQL-5, TU-013);
+        -- one run covers from_dt .. to_dt (source.date_range, TU-024)
+        LEFT JOIN (SELECT * FROM silver.base.dim_loan_contract WHERE valid_from <= DATE '{to_dt}' AND valid_to >= DATE '{from_dt}') c
                ON c.contract_id = b.contract_id
-              AND b.cob_dt BETWEEN c.valid_from AND c.valid_to
-        LEFT JOIN silver.base.dim_loan_product pr
+               AND b.cob_dt BETWEEN c.valid_from AND c.valid_to
+        LEFT JOIN (SELECT * FROM silver.base.dim_loan_product WHERE valid_from <= DATE '{to_dt}' AND valid_to >= DATE '{from_dt}') pr
                ON pr.product_code = UPPER(TRIM(b.product_code))
-              AND b.cob_dt BETWEEN pr.valid_from AND pr.valid_to
-        LEFT JOIN silver.base.dim_party p
+               AND b.cob_dt BETWEEN pr.valid_from AND pr.valid_to
+        LEFT JOIN (SELECT * FROM silver.base.dim_party WHERE valid_from <= DATE '{to_dt}' AND valid_to >= DATE '{from_dt}') p
                ON p.customer_id = b.customer_id
-              AND b.cob_dt BETWEEN p.valid_from AND p.valid_to
-        LEFT JOIN silver.base.dim_account a
+               AND b.cob_dt BETWEEN p.valid_from AND p.valid_to
+        LEFT JOIN (SELECT * FROM silver.base.dim_account WHERE valid_from <= DATE '{to_dt}' AND valid_to >= DATE '{from_dt}') a
                ON a.account_num = TRIM(b.disbursement_account)
-              AND b.cob_dt BETWEEN a.valid_from AND a.valid_to
-        WHERE b.cob_dt = DATE '{cob_dt}'
+               AND b.cob_dt BETWEEN a.valid_from AND a.valid_to
+        WHERE b.cob_dt BETWEEN DATE '{from_dt}' AND DATE '{to_dt}'
     step2:
       type: tempview
       name: tmp_loan_balance_contract_cls
@@ -70,7 +73,7 @@ source:
       name: tmp_loan_balance_customer_cls
       sql: |
         SELECT c.*,
-               MAX(c.debt_group_contract) OVER (PARTITION BY c.customer_id) AS debt_group
+               MAX(c.debt_group_contract) OVER (PARTITION BY c.cob_dt, c.customer_id) AS debt_group
         FROM tmp_loan_balance_contract_cls c
   sql: |
     WITH grp_rules AS (

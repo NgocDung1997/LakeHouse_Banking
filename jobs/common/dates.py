@@ -70,6 +70,14 @@ def fill_window(text: str, cob_dt: Union[date, str]) -> str:
     return text.replace("{cob_dt}", day.isoformat()).replace("{next_dt}", (day + timedelta(days=1)).isoformat())
 
 
+def range_window(event_col: str, first: date, last: date) -> str:
+    """Source condition for the events of every business date first .. last (both included), used by the bronze
+    incremental jobs for a --from-dt / --to-dt range: ONE query instead of one per date (tuning BD-1, TU-023).
+    Example: range_window("txn_ts", 2026-11-16, 2026-11-20) → "txn_ts >= DATE '2026-11-16' AND txn_ts < DATE '2026-11-21'".
+    cob_dt is then the date of event_col on each row (as in a full load)."""
+    return f"{event_col} >= DATE '{first.isoformat()}' AND {event_col} < DATE '{(last + timedelta(days=1)).isoformat()}'"
+
+
 def run_stamp() -> str:
     """Start time of the run in UTC, 'yyyymmddThhmmss' (e.g. '20261126T053116').
     Every job calls it once; the result is part of _batch_id = <table>_<run_stamp> ('customer_20261126T053116')."""
