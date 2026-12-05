@@ -55,6 +55,8 @@ Issues are grouped by **category**. Find your error message, then open the entry
 | [KI-033](#ki-033) | MERGE INTO: `UNRESOLVED_COLUMN` for a column that exists | Remove `write.spark.accept-any-schema` from the table |
 | [KI-037](#ki-037) | `ALTER TABLE ... RENAME TO`: `Namespace does not exist: bronze.t24` | Omit the catalog prefix after `RENAME TO` (`RENAME TO t24.<table>`) |
 | [KI-039](#ki-039) | Vietnamese text from MySQL looks garbled (`Vay mua Ã´ tÃ´`) | Put `SET NAMES utf8mb4;` at the top of MySQL `.sql` seed files |
+| [KI-044](#ki-044) | Spark: `DATATYPE_MISSING_SIZE ... "VARCHAR" requires a length` | Write `CAST(x AS STRING)` (works in Spark and DuckDB) |
+| [KI-045](#ki-045) | A date written by DuckDB is empty for a moment (two snapshots: `delete`, then `append`) | Known DuckDB limit: demo only, real bronze stays on Spark |
 
 **Resources (memory / CPU / disk limits)**
 
@@ -234,6 +236,26 @@ Filters, queries, table schemas.
 - **Why:** a Spark 3.5 bug when a filter with `coalesce(...)` is pushed down to an Iceberg table.
 - **Fix:** write `(<condition>) IS NOT TRUE` instead of `NOT coalesce(<condition>, false)` — same result.
   Already done in `overwrite_partition()` (`jobs/common/load_patterns.py`), used by every bronze job.
+
+<a id="ki-044"></a>
+### KI-044 · Spark refuses `VARCHAR` in a query written for DuckDB
+
+- **You see:** `ParseException: [DATATYPE_MISSING_SIZE] DataType "VARCHAR" requires a length parameter`
+  (`jobs/demo/lag_anomaly.py --engine spark`, 2026-12-05).
+- **Why:** in Spark SQL `VARCHAR` needs a length; DuckDB accepts plain `VARCHAR`.
+- **Fix:** use `CAST(x AS STRING)`: both engines accept it. Other names that differ: `unix_timestamp(ts)` (Spark) =
+  `epoch(ts)` (DuckDB) — see README §13.
+
+<a id="ki-045"></a>
+### KI-045 · DuckDB DELETE + INSERT on Iceberg is two commits, not one
+
+- **You see:** `bronze.demo.<table>$history` shows a `delete` snapshot and then an `append` snapshot ~40 ms apart for
+  every re-loaded date, both made current; snapshot `summary` has no `added-records` (2026-12-05, DuckDB 1.4.2).
+- **Why:** DuckDB-Iceberg commits the delete and the insert of one transaction as two snapshots; a reader in between
+  sees the date empty. DuckDB also writes no record counts in the snapshot summary.
+- **Fix:** none needed for the demo (ADR-021). This is why real bronze stays on Spark (atomic
+  `overwrite_partition`), and why the run audit of ADR-020 (record counts from the snapshot summary) only works on
+  Spark-written tables.
 
 <a id="ki-017"></a>
 ### KI-017 · "Column is out of order" when writing to Iceberg
@@ -456,7 +478,7 @@ the partial reload (`--where`) that fixed them.
 
 ## Add a new entry
 
-1. Take the next free ID: **KI-044** (technical) or **DI-001** (data). IDs are never reused or renumbered
+1. Take the next free ID: **KI-046** (technical) or **DI-001** (data). IDs are never reused or renumbered
    (removed: KI-005, KI-006, KI-007, KI-008, KI-013, KI-015, KI-016), so references elsewhere stay valid.
 2. Pick its category (Setup & configuration, Coding, SQL & tables, Resources, Validate — or Data issues) and add one line to
    that category's table in the Quick list. Put the entry in the matching section. If none fits, add a new category

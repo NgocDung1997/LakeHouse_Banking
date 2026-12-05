@@ -132,6 +132,7 @@ flowchart LR
 | `iceberg-rest-silver-dungafk` | `tabulario/iceberg-rest:1.6.0` | Catalog `silver`, warehouse `s3://lakehouse/silver/` | 8182 |
 | `iceberg-rest-gold-dungafk` | `tabulario/iceberg-rest:1.6.0` | Catalog `gold`, warehouse `s3://lakehouse/gold/` | 8183 |
 | `trino-dungafk` | `trinodb/trino:481` | SQL over the catalogs `bronze`, `silver`, `gold` (no authentication) | 8086 (HTTP) |
+| `duckdb-demo-dungafk` | `lakehouse-duckdb-demo:1.4.2` (custom) | DEMO only, profile `demo`: one-shot DuckDB runs (section 13); not started with the stack | — |
 
 Custom images:
 - **`lakehouse-spark:3.5.0`**: `apache/spark:3.5.0` (Java 11, Scala 2.12, Python 3.8) plus:
@@ -174,11 +175,13 @@ LakeHouse_Banking/
 │   └── trino/                     # Trino config + catalog/bronze, silver, gold .properties (Iceberg REST)
 ├── docker/
 │   ├── spark/                     # Dockerfile (Spark + Iceberg / S3 / JDBC JARs)
-│   └── jupyter/                   # Dockerfile, PySpark kernel, IPython startup script
+│   ├── jupyter/                   # Dockerfile, PySpark kernel, IPython startup script
+│   └── duckdb/                    # Dockerfile of the DuckDB demo image (section 13, profile `demo`)
 ├── init-data/
 │   ├── postgres/                  # Source schemas + seed data (runs on the first Postgres start)
 │   ├── mysql/                     # LOS schema + seed data (runs on the first MySQL start)
-│   └── sftp/                      # Sample SFTP files (card.csv, card_txn_20261123.csv, reference_master_20261123.xlsx)
+│   ├── sftp/                      # Sample SFTP files (card.csv, card_txn_20261123.csv, reference_master_20261123.xlsx)
+│   └── demo_duckdb/               # Small CSV seed for the DuckDB demo (section 13): atm_terminal, atm_withdrawal, fx_rate
 ├── secrets/                       # SSH private key for SFTP (git-ignored, mounted at /home/spark/secrets:ro)
 ├── jobs/                          # Mounted at /home/spark/jobs in spark-client-dungafk and jupyter-dungafk
 │   ├── common/
@@ -209,6 +212,7 @@ LakeHouse_Banking/
 │   │   ├── perf_common.py, bronze_bench.py   # shared helpers (perf names, timer, bronze write path)
 │   │   ├── iceberg_maintenance.py # compaction / expire snapshots / orphan files (TU-007), usable on real tables
 │   │   └── cleanup_perf.py        # deletes ALL fake data (perf schema, *.perf namespaces, SFTP perf folder)
+│   ├── demo/                      # DuckDB demo (section 13): duckdb_ingest.py, duckdb_reconcile.py, lag_anomaly.py
 │   └── auto/                      # CSV-driven bronze tooling (section 6.2)
 │       ├── bronze_tables.csv      # Job list: source / target domain + table, load_type, event_col, filter, active, source_system
 │       ├── bronze_columns.csv     # Columns to load per table (→ StructType SCHEMA)
@@ -686,3 +690,36 @@ docker exec spark-client-dungafk spark-submit /home/spark/jobs/tuning/cleanup_pe
 Heavy jobs: a table listed in `PARALLEL_READS` (`jobs/common/jdbc.py`, today `t24.transaction`) is read with range
 queries only when the job has more than one core and the read has ≥ 5M rows, e.g.
 `spark-submit --conf spark.cores.max=4 /home/spark/jobs/bronze/t24/bronze__t24__transaction.py`.
+
+---
+
+## 13. DuckDB demo (`jobs/demo/`, ADR-021)
+
+DEMO only: shows what DuckDB is good at next to Spark, on a small seed. The 14 real bronze tables stay on Spark.
+The service `duckdb-demo-dungafk` has the compose profile `demo`, so `docker compose up -d` never starts it; it runs
+one command and is removed (`run --rm`). It reads `.env` (MinIO keys, catalog URIs) and the bronze / silver / gold
+Iceberg REST catalogs, exactly like Spark and Trino.
+
+| Case | Script | What it shows |
+|---|---|---|
+| Ingest a small file | `duckdb_ingest.py [--table t] [--cob-dt D]` | CSV seed `init-data/demo_duckdb/` (3 tables × 2 dates) → `bronze.demo.atm_terminal`, `atm_withdrawal`, `fx_rate`. Not partitioned; re-run of a date = DELETE + INSERT in one DuckDB transaction (idempotent), but **two** Iceberg snapshots (KI-045) |
+| ④ Reconcile after Spark | `duckdb_reconcile.py --cob-dt D` | Read only: `bronze.t24.transaction` → `silver.base.fact_transaction` → `gold.common.agg_transaction_daily` (rows, duplicate `transaction_id`, total amount); OK / DIFF per check, exit 1 on a difference |
+| ⑤ Try SQL locally first | `lag_anomaly.py --engine duckdb` then `--engine spark` | One LAG / LEAD query (same card again within 10 min at another ATM / bigger amount) on the CSV seed with DuckDB, then the same text on Spark over `bronze.demo.atm_withdrawal`; only `epoch` ↔ `unix_timestamp` changes. The seed plants one case (card `…7777`, 2026-11-23) |
+
+```powershell
+docker compose --profile demo build duckdb-demo-dungafk
+docker compose --profile demo run --rm duckdb-demo-dungafk python jobs/demo/duckdb_ingest.py
+docker compose --profile demo run --rm duckdb-demo-dungafk python jobs/demo/duckdb_reconcile.py --cob-dt 2026-11-23
+docker compose --profile demo run --rm duckdb-demo-dungafk python jobs/demo/lag_anomaly.py --engine duckdb
+docker exec spark-client-dungafk spark-submit /home/spark/jobs/demo/lag_anomaly.py --engine spark
+# check from Trino: SELECT cob_dt, count(*) FROM bronze.demo.atm_withdrawal GROUP BY 1
+```
+
+Results 2026-12-05: ingest 6 dates × 0.2 s (Trino: 8 / 8, 25 / 28, 5 / 5 rows; re-run keeps 53 rows, one `_batch_id`);
+reconcile 2026-11-20 = 7/7 OK (2,000 rows, 49,981,578,505.71 on all three layers), 2026-11-23 = DIFF "bronze has rows"
+(no source events after 11-21), exit 1; LAG / LEAD: DuckDB on the CSV and Spark on the Iceberg table print the same
+2 rows. Spark → DuckDB names met in this demo: `unix_timestamp(ts)` → `epoch(ts)`; `CAST(x AS STRING)` in both
+(Spark rejects `VARCHAR` without a length, KI-044); Spark `date_sub(d, 1)` → `d - INTERVAL 1 DAY`;
+reading files: `spark.read.csv` → `read_csv(...)` with explicit `columns`. Remove the demo tables:
+`docker exec trino-dungafk trino --execute "DROP TABLE bronze.demo.atm_terminal"` (same for the other two) — only
+with the user's OK.

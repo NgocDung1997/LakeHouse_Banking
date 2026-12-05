@@ -323,6 +323,26 @@ services:
       iceberg-rest-gold-dungafk:
         condition: service_started
 
+  # ── DuckDB demo (ADR-021, profile "demo": never starts with the stack) ──
+  # One-shot container: loads the CSV seed init-data/demo_duckdb/ into bronze.demo.* with DuckDB through the bronze
+  # Iceberg REST catalog. Run: docker compose --profile demo run --rm duckdb-demo-dungafk python jobs/demo/duckdb_ingest.py
+  duckdb-demo-dungafk:
+    build: ./docker/duckdb
+    image: lakehouse-duckdb-demo:1.4.2
+    container_name: duckdb-demo-dungafk
+    profiles: ["demo"]
+    restart: "no"
+    env_file:
+      - .env
+    networks:
+      - lakehouse-net-dungafk
+    volumes:
+      - ./jobs:/home/demo/jobs:ro
+      - ./init-data/demo_duckdb:/home/demo/init-data/demo_duckdb:ro
+    depends_on:
+      iceberg-rest-bronze-dungafk:
+        condition: service_started
+
 volumes:
   minio_data:
   postgres_data:

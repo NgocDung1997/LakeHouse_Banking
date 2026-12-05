@@ -22,8 +22,9 @@ per-folder READMEs): add a section to the right file. Hand-offs between AI assis
 | CLAUDE.md (this file) | Working rules for AI + a SHORT status (no counts, no history) |
 
 Outside the repo: the credentials Excel `E:\Study\LakeHouseProject\_private\LakeHouse_Banking_Credentials.xlsx`
-(mandatory, ../AGENTS.md §2) and `E:\Study\LakeHouseProject\02_final\reports\LakeHouse_Banking_Overview.docx`
-(Vietnamese overview, rebuilt **only when the user asks**). Read the repo docs when needed instead of re-deriving.
+(mandatory, ../AGENTS.md §2) and a Vietnamese Word overview `E:\Study\LakeHouseProject\02_final\reports\LakeHouse_Banking_Overview.docx`
+(**does not exist at the moment**; build it only when the user asks — the current overview is the Markdown summary
+`E:\Study\LakeHouseProject\02_final\reports\Tong_hop_du_an_LakeHouse_Banking.md`). Read the repo docs when needed instead of re-deriving.
 
 **Known issues rule:** `docs/known_issues.md` Part A is the reader-facing log of errors and data problems already met.
 Whenever a new error or data problem is solved (or worked around), add a `KI-xxx` (technical) or `DI-xxx` (data, incl.
@@ -157,7 +158,7 @@ user says "update tài liệu" / "cập nhật tài liệu" / "update docs", fol
 
 ## 3. Current status (update this section at the end of each work session)
 
-**Last updated:** 2026-12-05 (tuning lab `jobs/tuning/`, TU-003..TU-008: parallel JDBC read, big SFTP CSV via MinIO, SCD merge-on-read, c360 from cashflow, Iceberg maintenance job, `txn_ts` index; SQL cases TU-009..TU-016: gold `lookups`, dims cut to the load date, SCD write order, metadata `MAX(sk)`; nested-join cases TU-017..TU-022 measured, rules only; uncommitted)
+**Last updated:** 2026-12-05 evening (git state after commit `036aa39`, open item for the backdate lab; earlier the same day: tuning lab `jobs/tuning/`, TU-003..TU-008: parallel JDBC read, big SFTP CSV via MinIO, SCD merge-on-read, c360 from cashflow, Iceberg maintenance job, `txn_ts` index; SQL cases TU-009..TU-016: gold `lookups`, dims cut to the load date, SCD write order, metadata `MAX(sk)`; nested-join cases TU-017..TU-022 measured, rules only; uncommitted)
 
 ### 3.1 Where things stand
 - Stack (Phase 1) running: MinIO, Postgres 15, MySQL 8.4.13 (`mysql-dungafk` :3306), Spark 3.5.0 (master / worker / client), Jupyter, Trino 481, one
@@ -165,20 +166,12 @@ user says "update tài liệu" / "cập nhật tài liệu" / "update docs", fol
 - Data: sources Postgres (`crm`, `t24`, `payment`), MySQL `los_db` (`los`), SFTP `192.168.196.185` (`card`, `ref`,
   SSH key auth) → bronze 14 tables → silver 14 tables (`base`, `pii`) → gold 9 tables (`common`, `c360`, `credit`,
   decisions G1–G8). Row counts per table: **docs/data_dictionary.md §1.3** (do not copy them here).
-- Another session (Crawler_Banking) works on a MinIO `landing` bucket + crawler user (`.env.example`,
-  `docker-compose.yml`, `conf/minio/`): leave those edits alone unless asked.
-- Git: branch `gold_layer`, last commit `03ac11b`. Uncommitted (2026-11-28): docs restructure (README with every
-  command; `docs/` = data_dictionary with §1.3 counts, known_issues with tuning, changelog; `tasks/`; pointer files
-  AGENTS.md / GEMINI.md; how_to_run.md, known_issues/, tuning/ and the two reference READMEs removed; validator
-  messages point to docs/known_issues.md), `jobs/common/yaml_job.py` + runner refactor, `load_patterns.py` MERGE
-  skip, `sftp.py` prefetch, KI-040, TU-001/002. Wait for the user to commit; check `git status` (`.env` must not be
-  staged) before committing.
-- 2026-12-05 uncommitted on top: `jobs/tuning/` (new, incl. `sql_tuning.py`), `run_gold.py` (`source.lookups`), 4 silver fact YAMLs + 3 gold YAMLs (TU-011 / TU-013), `jdbc.py` (PARALLEL_READS, SCD_TABLE_PROPERTIES), `sftp.py`
-  (big CSV path), `load_patterns.py` (SCD tables merge-on-read), c360 YAML, `conf/spark-defaults.conf` (`fs.s3.impl`),
-  `init-data/postgres/05_merchant_transaction.sql` (index), docs. Live changes: index on
-  `payment.merchant_transaction(txn_ts)`, 4 SCD tables altered to merge-on-read, 7 SCD tables `WRITE ORDERED BY` key.
-  Fake data still present (perf area).
-- Word overview outside the repo: `E:\Study\LakeHouseProject\02_final\reports\LakeHouse_Banking_Overview.docx` (on demand only).
+- MinIO `landing` bucket + `crawler_landing` user are owned here and used by Crawler_Banking (done 2026-11-28).
+- Git: branch `gold_layer`, last commit `036aa39` (2026-12-05, by the user: docs restructure, tuning lab and TU-001 …
+  TU-022 changes, `.claude/` of ADR-018, DQ rule of ADR-020). Working tree clean after that commit. Live changes made
+  by the tuning work: index on `payment.merchant_transaction(txn_ts)`, 4 SCD tables merge-on-read, 7 SCD tables
+  `WRITE ORDERED BY` key. Fake data still present (perf area).
+- Word overview outside the repo: not built (on demand only, see the top of this file).
 
 ### 3.2 Code rules (the file list is in README §3, do not repeat it here)
 - `jobs/common/` holds the shared code (user request "functions used often go to common"); its comments are
@@ -228,6 +221,9 @@ user says "update tài liệu" / "cập nhật tài liệu" / "update docs", fol
   on `cob_dt`. Group B only as simple `fact_merchant_transaction` (CDC later).
 - **No test mode** (`--test` removed): every job writes the real tables; verify by re-running dates already loaded
   (idempotent: silver re-run writes 0 rows) and comparing counts in Trino. Do not add it back.
+- **DuckDB = demo only** (user decision 2026-12-05, ADR-021): `jobs/demo/` + seed `init-data/demo_duckdb/` +
+  service `duckdb-demo-dungafk` (profile `demo`, Python 3.12, DuckDB 1.4.2). Real bronze stays on Spark; do not move
+  real tables to DuckDB. Demo tables `bronze.demo.*` are not partitioned and are not in data_dictionary §1.3.
 - **No data validation in the load jobs** (no row counts, no duplicate-key checks). Data quality is a **separate step**
   (user decision 2026-12-05, ADR-020, not built yet): own metadata-driven framework — rules in a `dq:` section of the
   silver / gold YAML and `dq_rules.csv` for bronze, one runner `run_dq.py`, severity `error` | `warn`; run audit from
@@ -237,6 +233,10 @@ user says "update tài liệu" / "cập nhật tài liệu" / "update docs", fol
 - When the user asks to save cost: change code, run ONE job to prove it, let the user run the rest.
 
 ### 3.4 Open items
+- `jobs/tuning/backdate_tuning.py` (back-dated runs over one month, cases BD-1 … BD-7) is committed but its
+  results are **not written yet**: no TU-023+ entry in docs/known_issues.md. Its raw output was only in temp logs
+  (BD-5 / BD-6 runs 2–3 show 0.2 s: most likely nothing left to write, not a real gain). Finish and re-measure
+  before claiming any gain (tuning rule).
 - Fake tuning data still on disk (~3 GB Postgres `perf`, Iceberg `*.perf`, 300 MB on SFTP): delete with
   `jobs/tuning/cleanup_perf.py --yes` only with the user's OK.
 - `iceberg_maintenance.py` is not scheduled and was not run on real tables (expire_snapshots removes time travel):
